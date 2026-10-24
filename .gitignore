@@ -4,3 +4,5 @@ wrangler.toml
 node_modules/
 package.json
 package-lock.json
+
+config_cache.json

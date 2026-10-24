@@ -1,7 +1,3 @@
-import {
-    handleRequest as dockerProxyHandler,
-    responseUnauthorized,
-} from './docker.js';
 import { handleRequest as ddnsHandler } from './ddns.js';
 
 export default {
@@ -207,8 +203,11 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     return ddnsHandler(request, env);
 
 
-  // default docker hub proxy
-    return dockerProxyHandler(request);
+    // 404 Not Found for unmatched routes
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "Content-Type": "text/plain; charset=utf-8" }
+    });
   }
 };
 

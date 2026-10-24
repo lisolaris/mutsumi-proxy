@@ -6,16 +6,6 @@
 
 ## 功能
 
-### Docker Registry 代理
-
-代理主流容器镜像仓库：
-
-- Docker Hub（`/docker`）
-- Quay.io（`/quay`）
-- GCR / GHCR / K8s Registry（`/gcr`, `/ghcr`, `/k8s` 等）
-
-自动处理认证、Token 签发以及 Docker Hub 的 blob 重定向。
-
 ### 通用 CORS 代理
 
 通过 `/cors/<target-url>` 转发请求并补全 CORS 响应头，支持预检（OPTIONS）请求。
@@ -53,14 +43,7 @@
 ## 使用示例
 
 ```bash
-# Docker 镜像代理
-docker pull <workers.domain>/docker/library/nginx:latest
-
 # DDNS 更新
 curl -H "Authorization: Bearer <token>" \
   "https://<workers.domain>/ddns/update/my-subdomain"
 ```
-
-## 致谢
-
-Docker 代理部分代码源自 [cloudflare-docker-proxy](https://github.com/ciiiii/cloudflare-docker-proxy)。所有权利归于原作者。
