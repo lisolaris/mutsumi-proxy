@@ -185,7 +185,7 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     const countStr = url.searchParams.get("n");
     const count = countStr ? Math.min(Math.max(parseInt(countStr, 10) || 1, 1), 100) : 1;
     const uuids = Array.from({ length: count }, () => crypto.randomUUID());
-    const body = count === 1 ? { uuid: uuids[0] } : { count, uuids };
+    const body = uuids.join("\n");
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: {
