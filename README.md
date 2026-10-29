@@ -20,6 +20,22 @@
 - 支持 Cloudflare KV 持久化 IP 状态（可选）
 - 按子域名互斥锁，避免并发更新冲突
 
+### Pastebin 文本分享
+
+通过 KV 存储文本，支持自定义或随机 slug，可选的读取口令由管理员在创建时设置。
+
+| 路径 | 说明 |
+|------|------|
+| `/pastebin` | 取回主界面：输入 slug 与可选口令 |
+| `/pastebin/admin` | 管理界面：登录后可创建、覆盖、查看列表、删除 |
+| `/p/<slug>` | 分享链接，有口令时显示口令表单 |
+| `/p/<slug>?raw=1` | 返回 `text/plain` |
+
+- 管理与写入共用一条 secret：`PASTEBIN_ADMIN_PASSWORD`
+- 管理员会话使用 HMAC 签名的 HttpOnly Cookie，有效期 7 天
+- 条目存于 KV 的 `paste:<slug>`，列表直接读取 KV metadata，不读取正文
+- 注意：KV 是最终一致的，创建/删除后管理列表最长可能有约 60 秒延迟
+
 ### 工具端点
 
 | 路径 | 说明 |
@@ -37,8 +53,13 @@
 1. 复制 `wrangler.toml.example` 为 `wrangler.toml` 并填入配置
 2. 设置 secret：`npx wrangler secret put CF_API_TOKEN`（DDNS 需要）
 3. 设置 DDNS 配置：`npx wrangler secret put DDNS_CONFIG`
-4. （可选）创建 KV 命名空间用于 DDNS IP 缓存：`npx wrangler kv namespace create DDNS_STATE`
-5. 部署：`npx wrangler deploy`
+4. 设置 Pastebin 管理员口令：`npx wrangler secret put PASTEBIN_ADMIN_PASSWORD`
+5. 创建 KV 命名空间（DDNS IP 缓存 + Pastebin 存储共用）：
+   `npx wrangler kv namespace create RiNG`，把 id 填入 `wrangler.toml`
+6. 部署：`npx wrangler deploy`
+
+代码不硬编码 KV binding 名：设置了 `KV_BINDING` 时按该名字查找，否则自动探测
+`env` 中唯一的 KV 绑定。只有一个 KV 时无需额外配置。
 
 ## 使用示例
 
@@ -46,4 +67,11 @@
 # DDNS 更新
 curl -H "Authorization: Bearer <token>" \
   "https://<workers.domain>/ddns/update/my-subdomain"
+
+# 读取无口令的 memo
+curl "https://<workers.domain>/p/<slug>?raw=1"
+
+# 读取有口令的 memo
+curl -X POST -d "password=<paste-password>" \
+  "https://<workers.domain>/p/<slug>?raw=1"
 ```
