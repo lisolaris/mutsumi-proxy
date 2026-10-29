@@ -1,4 +1,5 @@
 import { handleRequest as ddnsHandler } from './ddns.js';
+import { handleRequest as pastebinHandler } from './pastebin.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -201,6 +202,17 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
   // 例如: /ddns/update/my-sub-domain
   if (url.pathname.startsWith("/ddns/update/"))
     return ddnsHandler(request, env);
+
+
+  // /pastebin 取回界面与管理界面，/p/<slug> 为分享链接
+  if (
+    url.pathname === "/pastebin" ||
+    url.pathname === "/pastebin/" ||
+    url.pathname === "/pastebin/admin" ||
+    url.pathname === "/pastebin/admin/" ||
+    url.pathname.startsWith("/p/")
+  )
+    return pastebinHandler(request, env);
 
 
     // 404 Not Found for unmatched routes
