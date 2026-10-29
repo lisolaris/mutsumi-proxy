@@ -2,6 +2,8 @@
 // 1:1 移植自 ddns-backend (FastAPI → Cloudflare Worker)
 // 参考: ../ddns-backend/app/main.py, config.py, cloudflare.py, ip_utils.py
 
+import { resolveKV } from "./kv.js";
+
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 // ── 配置解析 ──────────────────────────────────────────────
@@ -100,24 +102,27 @@ function parseConfig(env) {
 
 // ── IP 状态追踪（KV 持久化） ──────────────────────────────
 // 使用 Cloudflare KV 存储上次更新的 IP，Worker 重启后仍可读取。
-// 如未绑定 DDNS_STATE KV 命名空间，自动降级为内存缓存（跨请求不持久）。
+// KV 绑定由 resolveKV() 解析（KV_BINDING 显式配置或自动探测），
+// 未配置/探测不到时自动降级为内存缓存（跨请求不持久）。
+//
+// key 统一加 `ddns:` 前缀，避免与其他功能的 key（如 Pastebin 的 `paste:`）混淆。
 
 const _memFallback = new Map();
 
-async function getLastIP(env, subdomain) {
-  if (env.DDNS_STATE) {
+async function getLastIP(kv, subdomain) {
+  if (kv) {
     try {
-      const val = await env.DDNS_STATE.get(`ip:${subdomain}`);
+      const val = await kv.get(`ddns:ip:${subdomain}`);
       if (val != null) return val;
     } catch { /* 降级到内存 */ }
   }
   return _memFallback.get(subdomain) || null;
 }
 
-async function setLastIP(env, subdomain, ip) {
-  if (env.DDNS_STATE) {
+async function setLastIP(kv, subdomain, ip) {
+  if (kv) {
     try {
-      await env.DDNS_STATE.put(`ip:${subdomain}`, ip);
+      await kv.put(`ddns:ip:${subdomain}`, ip);
       return;
     } catch { /* 降级到内存 */ }
   }
@@ -319,6 +324,16 @@ export async function handleRequest(request, env) {
     });
   }
 
+  // ── 解析 KV 绑定（IP 状态缓存，可选） ────────────────
+  // 绑定名不做硬编码；解析失败只影响「IP 未变则跳过」的优化，
+  // 因此这里降级为内存状态，而不是让整个请求失败。
+  let kv = null;
+  try {
+    kv = resolveKV(env);
+  } catch (e) {
+    console.warn(`[ddns] ${e.message}; falling back to in-memory state`);
+  }
+
   // ── 认证 ──────────────────────────────────────────────
   const auth = authenticate(request.headers.get("Authorization"), subdomain, config);
   if (!auth.ok) {
@@ -375,7 +390,7 @@ export async function handleRequest(request, env) {
 
   // ── 带锁执行更新 ────────────────────────────────────
   return withLock(subdomain, async () => {
-    const previousIP = await getLastIP(env, subdomain);
+    const previousIP = await getLastIP(kv, subdomain);
 
     // IP 未变且未强制 → 跳过
     if (!forced && previousIP === currentIP) {
@@ -407,7 +422,7 @@ export async function handleRequest(request, env) {
     }
 
     // 保存当前 IP 到 KV
-    await setLastIP(env, subdomain, currentIP);
+    await setLastIP(kv, subdomain, currentIP);
 
     return new Response(
       JSON.stringify({
