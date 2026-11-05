@@ -36,6 +36,16 @@
 - 条目存于 KV 的 `paste:<slug>`，列表直接读取 KV metadata，不读取正文
 - 注意：KV 是最终一致的，创建/删除后管理列表最长可能有约 60 秒延迟
 
+### 经典 IE 错误页
+
+`/shdoclc/{code}` 返回从旧版 Windows `shdoclc.dll` 提取的 Internet Explorer 错误页（图标已 base64 内嵌），并附带对应的真实 HTTP 状态码。
+
+- 专属页面：400 / 403 / 404 / 406 / 408 / 409 / 410 / 500 / 501
+- 其余 4xx/5xx 落到通用错误页；别名：`dns`（502）、`syntax`（400）、`servbusy`（408）、`gen`（500）
+- 页面存于 `assets/shdoclc/`（单一来源，图标已 base64 内嵌，经 Workers Static
+  Assets 的 `ASSETS` binding 取用；小写连字符命名，注意勿用裸 `404.html`——
+  它是 wrangler 的保留名）
+
 ### 工具端点
 
 | 路径 | 说明 |
@@ -47,6 +57,7 @@
 | `/generate_204` | 返回 204 No Content |
 | `/dummy` | 返回 200 空响应 |
 | `/teapot` | 返回 418 I'm a teapot |
+| `/shdoclc/{code}` | 经典 IE 错误页（附真实状态码） |
 
 ## 部署
 

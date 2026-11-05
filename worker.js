@@ -1,5 +1,6 @@
 import { handleRequest as ddnsHandler } from './ddns.js';
 import { handleRequest as pastebinHandler } from './pastebin.js';
+import { handleRequest as shdoclcHandler } from './shdoclc.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -213,6 +214,11 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     url.pathname.startsWith("/p/")
   )
     return pastebinHandler(request, env);
+
+
+  // /shdoclc/{code} 返回带图标的经典 IE 错误页
+  if (url.pathname === "/shdoclc" || url.pathname.startsWith("/shdoclc/"))
+    return shdoclcHandler(request, env);
 
 
     // 404 Not Found for unmatched routes

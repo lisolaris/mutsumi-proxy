@@ -2,6 +2,15 @@ name = "mutsumi-proxy"
 main = "worker.js"
 compatibility_date = "2025-09-16"
 
+# ── shdoclc 静态资源（/shdoclc/{code} 经典 IE 错误页） ─────
+# 页面存于 assets/shdoclc/，Worker 经 ASSETS binding 取用并附真实状态码返回。
+# run_worker_first: /shdoclc/* 请求始终先走 Worker，避免资产的干净 URL
+# （如 /shdoclc/syntax）被资产层 200 直接接管、丢失错误状态码语义。
+[assets]
+directory = "./assets"
+binding = "ASSETS"
+run_worker_first = ["/shdoclc/*"]
+
 # ── Cloudflare API Token（必须，用 secret 设置） ──────────
 # npx wrangler secret put CF_API_TOKEN
 
