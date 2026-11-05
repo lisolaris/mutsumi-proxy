@@ -31,29 +31,6 @@ function pageFile(pageKey) {
   return `/shdoclc/${pageKey.replace(/_/g, "-")}.html`;
 }
 
-const HELP_TEXT = [
-  "shdoclc - classic Internet Explorer error pages (icons embedded)",
-  "",
-  "Usage: /shdoclc/{code}",
-  "",
-  "Status codes:",
-  "  /shdoclc/400        Bad Request",
-  "  /shdoclc/403        Forbidden",
-  "  /shdoclc/404        Not Found",
-  "  /shdoclc/406        Not Acceptable",
-  "  /shdoclc/408, 409   Server too busy",
-  "  /shdoclc/410        Gone",
-  "  /shdoclc/500        Internal Server Error",
-  "  /shdoclc/501        Not Implemented",
-  "  /shdoclc/{other}    any other 4xx/5xx code -> generic error page",
-  "",
-  "Aliases:",
-  "  /shdoclc/dns        Cannot find server / DNS error (returns 502)",
-  "  /shdoclc/syntax     Invalid syntax error (returns 400)",
-  "  /shdoclc/servbusy   Server too busy (returns 408)",
-  "  /shdoclc/gen        Generic error page (returns 500)",
-].join("\n");
-
 function jsonResponse(obj, status) {
   return new Response(JSON.stringify(obj), {
     status,
@@ -64,18 +41,40 @@ function jsonResponse(obj, status) {
   });
 }
 
+// 从 Static Assets 取页面内容，套上真实状态码返回
+// （资产本身以 200 服务，状态码由调用方决定）
+async function servePage(request, env, pageKey, status) {
+  let asset;
+  try {
+    asset = await env.ASSETS.fetch(new URL(pageFile(pageKey), request.url));
+  } catch {
+    return jsonResponse(
+      { error: "ASSETS binding unavailable", hint: "Check [assets] config in wrangler.toml" },
+      500
+    );
+  }
+  if (!asset.ok) {
+    return jsonResponse(
+      { error: "Page asset missing", hint: pageFile(pageKey) },
+      500
+    );
+  }
+
+  return new Response(asset.body, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+    },
+  });
+}
+
 export async function handleRequest(request, env) {
   const url = new URL(request.url);
   const code = url.pathname.slice("/shdoclc/".length).replace(/\/+$/, "");
 
   if (code === "") {
-    return new Response(HELP_TEXT + "\n", {
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "public, max-age=3600",
-        "Access-Control-Allow-Origin": "*",
-      },
-    });
+    return servePage(request, env, "index", 200);
   }
 
   let pageKey;
@@ -109,29 +108,10 @@ export async function handleRequest(request, env) {
     [pageKey, status] = alias;
   }
 
-  // 从 Static Assets 取页面内容
-  let asset;
-  try {
-    asset = await env.ASSETS.fetch(new URL(pageFile(pageKey), request.url));
-  } catch {
-    return jsonResponse(
-      { error: "ASSETS binding unavailable", hint: "Check [assets] config in wrangler.toml" },
-      500
-    );
-  }
-  if (!asset.ok) {
-    return jsonResponse(
-      { error: "Page asset missing", hint: pageFile(pageKey) },
-      500
-    );
-  }
+  return servePage(request, env, pageKey, status);
+}
 
-  // 套上真实状态码返回（资产本身以 200 服务，状态码由本路由决定）
-  return new Response(asset.body, {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "public, max-age=3600",
-    },
-  });
+// 全站未匹配路由的 404：返回 IE 风格 404 页
+export function notFoundPage(request, env) {
+  return servePage(request, env, "http_404", 404);
 }

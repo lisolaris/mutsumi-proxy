@@ -1,6 +1,6 @@
 import { handleRequest as ddnsHandler } from './ddns.js';
 import { handleRequest as pastebinHandler } from './pastebin.js';
-import { handleRequest as shdoclcHandler } from './shdoclc.js';
+import { handleRequest as shdoclcHandler, notFoundPage as shdoclcNotFound } from './shdoclc.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -221,11 +221,8 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     return shdoclcHandler(request, env);
 
 
-    // 404 Not Found for unmatched routes
-    return new Response("Not Found", {
-      status: 404,
-      headers: { "Content-Type": "text/plain; charset=utf-8" }
-    });
+    // 404 Not Found for unmatched routes（经典 IE 404 页）
+    return shdoclcNotFound(request, env);
   }
 };
 
