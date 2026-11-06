@@ -24,6 +24,7 @@ const ALIAS_MAP = {
   syntax: ["syntax", 400],
   servbusy: ["servbusy", 408],
   gen: ["http_gen", 500],
+  search: ["search", 200], // 复古搜索页（功能页，非错误页）
 };
 
 // 页面 key → assets/shdoclc/ 下的文件名（下划线转连字符）
@@ -69,9 +70,47 @@ async function servePage(request, env, pageKey, status) {
   });
 }
 
+// /shdoclc/search/api?q=... —— Wiby JSON API 代理
+// （Wiby 不带 CORS 头，浏览器无法直连；由 Worker 出站转发）
+async function searchApi(request) {
+  const url = new URL(request.url);
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
+  if (!q) {
+    return jsonResponse({ query: "", results: [] }, 200);
+  }
+
+  let data;
+  try {
+    const resp = await fetch("https://wiby.me/json/?q=" + encodeURIComponent(q), {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) throw new Error(`upstream ${resp.status}`);
+    data = await resp.json();
+  } catch (err) {
+    console.log("wiby proxy failed:", err && err.message, err && err.name, err && err.cause && err.cause.message);
+    return jsonResponse(
+      { query: q, results: [], error: "Wiby is unreachable right now. Try again later." },
+      502
+    );
+  }
+  if (!Array.isArray(data)) data = [];
+
+  return new Response(JSON.stringify({ query: q, results: data }), {
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 export async function handleRequest(request, env) {
   const url = new URL(request.url);
   const code = url.pathname.slice("/shdoclc/".length).replace(/\/+$/, "");
+
+  if (code === "search/api") {
+    return searchApi(request);
+  }
 
   if (code === "") {
     return servePage(request, env, "index", 200);

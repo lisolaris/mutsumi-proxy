@@ -1,0 +1,110 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<html>
+
+<head>
+<style>
+body {background: #ffffff; font: 10pt/13pt verdana}
+td {font: 10pt/13pt verdana}
+.logo {font: bold 28pt "Times New Roman", serif; color: #000000}
+.tagline {font: 10pt verdana; color: #666666}
+a:link {color: #0000cc}
+a:visited {color: #551a8b}
+input.text {border: 2px inset #c0c0c0; font: 10pt verdana; width: 300px}
+input.go {font: 10pt verdana}
+.rtitle {font: 12pt/16pt verdana}
+.rurl {color: #008000; font: 9pt/12pt verdana}
+.rsnippet {color: #333333; font: 10pt/13pt verdana}
+#status {color: #666666}
+#footer {color: #666666; font: 9pt/12pt verdana}
+</style>
+<meta HTTP-EQUIV="Content-Type" Content="text-html; charset=Windows-1252">
+<title>Wiby Search - the vintage web</title>
+</head>
+
+<body bgcolor="white">
+
+<center>
+<table width="500" cellpadding="4" cellspacing="0">
+  <tr>
+    <td align="center">
+      <span class="logo">Wiby</span>
+      <br><span class="tagline">Search the vintage web</span>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <form action="/shdoclc/search" method="get">
+        <input class="text" type="text" name="q" id="q" maxlength="100">
+        <input class="go" type="submit" value="Search">
+      </form>
+    </td>
+  </tr>
+  <tr>
+    <td id="status" align="center">&nbsp;</td>
+  </tr>
+  <tr>
+    <td id="results"></td>
+  </tr>
+  <tr>
+    <td id="footer" align="center">
+      <br><hr color="#C0C0C0" noshade>
+      Results from <a href="https://wiby.me" target="_blank" rel="noopener noreferrer">wiby.me</a> &mdash;
+      a search engine for the classic web.
+      <br><a href="/shdoclc/">Back to shdoclc</a>
+    </td>
+  </tr>
+</table>
+</center>
+
+<SCRIPT>
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+
+function render(data) {
+  var status = document.getElementById("status");
+  var box = document.getElementById("results");
+  if (data.error) {
+    status.innerHTML = " " + esc(data.error);
+    return;
+  }
+  if (!data.results.length) {
+    status.innerHTML = "No results found for &quot;" + esc(data.query) + "&quot;.";
+    return;
+  }
+  status.innerHTML = data.results.length + " result(s) for &quot;" + esc(data.query) + "&quot;:";
+  var html = "";
+  for (var i = 0; i < data.results.length; i++) {
+    var r = data.results[i];
+    html += "<div class=\"result\">"
+      + "<div class=\"rtitle\"><a href=\"" + esc(r.URL) + "\">" + esc(r.Title) + "</a></div>"
+      + "<div class=\"rsnippet\">" + esc(r.Snippet) + "</div>"
+      + "<div class=\"rurl\">" + esc(r.URL) + "</div>"
+      + "</div>";
+  }
+  box.innerHTML = html;
+}
+
+function doSearch(q) {
+  document.getElementById("status").innerHTML = "Searching...";
+  fetch("/shdoclc/search/api?q=" + encodeURIComponent(q))
+    .then(function (r) { return r.json(); })
+    .then(render)
+    .catch(function () {
+      document.getElementById("status").innerHTML = " Search is unavailable right now.";
+    });
+}
+
+(function () {
+  var q = new URLSearchParams(location.search).get("q");
+  if (q) {
+    document.getElementById("q").value = q;
+    doSearch(q);
+  }
+})();
+</SCRIPT>
+
+</body>
+</html>
