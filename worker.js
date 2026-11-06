@@ -182,16 +182,15 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     });
   }
 
-  // /uuid 生成 UUID
+  // /uuid 生成 UUID（纯文本，每行一个）
   if (url.pathname === "/uuid") {
     const countStr = url.searchParams.get("n");
     const count = countStr ? Math.min(Math.max(parseInt(countStr, 10) || 1, 1), 100) : 1;
     const uuids = Array.from({ length: count }, () => crypto.randomUUID());
-    const body = uuids.join("\n");
-    return new Response(JSON.stringify(body), {
+        return new Response(uuids.join("\n") + "\n", {
       status: 200,
       headers: {
-        "Content-Type": "application/json; charset=utf-8",
+        "Content-Type": "text/plain; charset=utf-8",
         "Access-Control-Allow-Origin": "*",
         "Cache-Control": "no-store"
       }
