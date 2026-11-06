@@ -8,19 +8,28 @@ export default {
     const css_paths = ["/bing.css", "/bing-no-logo.css", "/bing-no-logo-search.css"]
 
 
-    // / cucumber
-    if (url.pathname === "/")
-      return new Response(`
-        <!DOCTYPE html><html><head><meta><title></title>
-        <style>html,body{margin:0;height:100vh;display:flex;justify-content:center;align-items:center;overflow:hidden;background:#000}img{max-width:100%;max-height:100%;width:auto;height:auto}</style></head>
-        <body><img src="https://s3.sorali.org/image/mutsumi.jpg" alt="-_-"></body></html>
-      `, {
+    // / 站点能力页（GitHub README 主题，静态资产: assets/home.html）
+    if (url.pathname === "/") {
+      let home;
+      try {
+        home = await env.ASSETS.fetch(new URL("/home.html", request.url));
+      } catch {
+        home = null;
+      }
+      if (!home || !home.ok) {
+        return new Response("Home page asset missing (check [assets] config in wrangler.toml)", {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8" }
+        });
+      }
+      return new Response(home.body, {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "public, max-age=3600",
           "Content-Security-Policy": "img-src 'self' https://s3.sorali.org"
         }
       });
+    }
 
     // favicon: 代理返回，避免跨域 CSP 问题
     if (url.pathname === "/favicon.ico") {
@@ -187,7 +196,7 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     const countStr = url.searchParams.get("n");
     const count = countStr ? Math.min(Math.max(parseInt(countStr, 10) || 1, 1), 100) : 1;
     const uuids = Array.from({ length: count }, () => crypto.randomUUID());
-        return new Response(uuids.join("\n") + "\n", {
+    return new Response(uuids.join("\n") + "\n", {
       status: 200,
       headers: {
         "Content-Type": "text/plain; charset=utf-8",

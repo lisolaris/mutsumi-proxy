@@ -55,7 +55,7 @@
 |------|------|
 | `/` | 首页图片 |
 | `/echo` | 返回请求调试信息（IP、Headers、Cloudflare Geo） |
-| `/uuid?n=<count>` | 生成 UUID（最多 100 个） |
+| `/uuid?n=<count>` | 生成 UUID（最多 100 个，纯文本每行一个） |
 | `/status/<code>` | 返回指定 HTTP 状态码 |
 | `/generate_204` | 返回 204 No Content |
 | `/dummy` | 返回 200 空响应 |
