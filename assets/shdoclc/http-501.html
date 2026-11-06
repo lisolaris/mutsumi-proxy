@@ -11,7 +11,6 @@ a:visited		{font:8pt/11pt verdana; color:#4e4e4e}
 </head>
 <script> 
 
-
 function Related(){
 	userURL=document.location.href;
 
@@ -22,7 +21,7 @@ function Related(){
 	CurrentURL=userURL.substring(BeginURL,DocURL.length);
 	
 	//Build the query
-	RelatedServiceURL="http://related.msn.com/related.asp?url=";
+	RelatedServiceURL="https://www.bing.com/search?q=";
 	
 	//Perform simple check for Intranet URLs 
 	//this is where the http or https will be, as found by searching for :// but skip res:
@@ -36,7 +35,7 @@ function Related(){
 	
 	if (urlresult.indexOf(".",0) < 1) userURL="Intranet URL";
 	finalURL = RelatedServiceURL + encodeURIComponent(userURL);
-	window.open(finalURL, "_search");
+	window.open(finalURL);
 	
 }
 
@@ -70,20 +69,9 @@ function Homepage(){
 
 	document.write('<A target=_top HREF="' + urlresult + '">' + displayresult + "</a>");
 }
-function doSearch()
-{
-    saOC.NavigateToDefaultSearch();
-}
-
-function initPage() 
-{
-    document.body.insertAdjacentHTML("afterBegin","<object id=saOC CLASSID='clsid:B45FF030-4447-11D2-85DE-00C04FA35C89' HEIGHT=0 width=0></object>");
-}
-
 </script>
 
-
-<body bgcolor="white" onload="initPage()">
+<body bgcolor="white">
 <table width="400" cellpadding="3" cellspacing="5">
   <tr>
     <td id="tableProps" valign="top" align="left"><img id="pagerrorImg" SRC="data:image/gif;base64,R0lGODlhGQAhAKL/AP///8zMzICAgAAA/wAAAAAAAAAAAAAAACwAAAAAGQAhAEADgyi63AwwikirpYFMO7ofF5Bt1WdaGaGubOuyZGhNgUBAMSV8eTTKp8tPRoQMizqbDll59Yy7gSAQOjJRGuCnmg0Fsc+rqCuuWJnKZXmaBoRlm9rtzTyXx+FoJ2yH7qlCZHdGghhfZoUUhxiJEYs+jSImgIh0SH1imFcjAZ2en6ChnQQJADuaBAkAOw=="
@@ -107,8 +95,8 @@ function initPage()
       <img border=0 src="data:image/gif;base64,R0lGODlhDQAQAJH/AP///4CAgAAAAAAAACwAAAAADQAQAEACK5SPoKKh74B5LS4G7aWU+VZ1WAhEE8ed6DmCUlIF8nNG2svZWzzvUIoIIgoAOw==" width="13" height="16"
         alt="refresh.gif (82 bytes)" align="middle"></a> <a xhref="javascript:location.reload()" target="_self">Refresh</a> button, or try again later.<br>
       </li>
-      <li ID="instructionsText3">Click <a  href="javascript:doSearch()"><img border=0 src="data:image/gif;base64,R0lGODlhEAAQAJH/AP///8DAwICAgAAAACwAAAAAEAAQAEACS4Q9mXcDMWAwUzqQZNhcXLRFykdWyuY1XCigQ3tFz1sB3seMMdI45pL7rQIpTIgzaqVOEMGB+HLIINNHM7aZtaAYBiaipDa8ZISjAAA7" width="16" height="16" alt="search.gif (114 bytes)" align="center"> Search</a> to look for information on the Internet. </li>
-      <li id="instructionsText4">You can also see <a onclick="Related();event.returnValue=false" href="">a list of related sites.</a>     
+      <li ID="instructionsText3">Click <a  href="https://www.bing.com/" target="_blank" rel="noopener noreferrer"><img border=0 src="data:image/gif;base64,R0lGODlhEAAQAJH/AP///8DAwICAgAAAACwAAAAAEAAQAEACS4Q9mXcDMWAwUzqQZNhcXLRFykdWyuY1XCigQ3tFz1sB3seMMdI45pL7rQIpTIgzaqVOEMGB+HLIINNHM7aZtaAYBiaipDa8ZISjAAA7" width="16" height="16" alt="search.gif (114 bytes)" align="center"> Search</a> to look for information on the Internet. </li>
+      <li id="instructionsText4">You can also see <a onclick="Related();return false" href="https://www.bing.com/">a list of related sites.</a>     
 </ul>
    
 	
