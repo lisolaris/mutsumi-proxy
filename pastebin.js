@@ -611,11 +611,15 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-
 textarea{resize:vertical;min-height:180px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55}
 button{padding:10px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
 button.link{background:none;color:var(--muted);padding:4px;font-weight:400}
+button.secondary{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-weight:500;padding:7px 14px;font-size:13px;flex-shrink:0}
+button.secondary:hover{border-color:var(--muted)}
+button.secondary.copied{color:var(--ok);border-color:var(--ok)}
 button.danger{background:var(--danger)}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 .sublink{margin:16px 0 0;text-align:center;font-size:13px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.row p{margin:0}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .checks{display:flex;gap:18px;flex-wrap:wrap}
 label.check{flex-direction:row;align-items:center;gap:8px;font-size:13px}
@@ -690,6 +694,7 @@ function renderPastePage(slug, content, metadata) {
         <h1>${escapeHtml(title)}</h1>
         <p class="muted">提取码 <code>${escapeHtml(slug)}</code> · ${escapeHtml(langLabel)} · 更新于 ${fmtTime(metadata?.u)}</p>
       </div>
+      <button type="button" id="copy-btn" class="secondary">复制</button>
     </div>
     <pre class="${preClass}"><code id="paste-code" class="language-${escapeHtml(lang)}">${escapeHtml(content)}</code></pre>
   </main>
@@ -702,7 +707,49 @@ function renderPastePage(slug, content, metadata) {
 <script nonce="${nonce}">
 window.addEventListener("DOMContentLoaded", function () {
   var el = document.getElementById("paste-code");
+  var rawText = el ? el.textContent : "";
   if (el && window.hljs) hljs.highlightElement(el);
+
+  var btn = document.getElementById("copy-btn");
+  if (!btn) return;
+  var timer = null;
+  function showState(text, ok) {
+    btn.textContent = text;
+    btn.classList.toggle("copied", !!ok);
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () {
+      btn.textContent = "复制";
+      btn.classList.remove("copied");
+    }, 1800);
+  }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) resolve();
+        else reject(new Error("copy failed"));
+      } catch (err) {
+        reject(err);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    });
+  }
+  btn.addEventListener("click", function () {
+    copyText(rawText).then(
+      function () { showState("已复制", true); },
+      function () { showState("复制失败", false); }
+    );
+  });
 });
 </script>`;
   const csp = `default-src 'none'; style-src 'unsafe-inline' https://cdnjs.cloudflare.com; script-src 'nonce-${nonce}' https://cdnjs.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
