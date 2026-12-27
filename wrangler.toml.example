@@ -42,14 +42,15 @@ run_worker_first = ["/shdoclc/*"]
 #
 # binding 名可任意取（示例为 RiNG），代码不硬编码 binding 名：
 #   1. 若设置了 [vars] KV_BINDING，则按该名字查找
-#   2. 否则自动探测 env 中唯一的 KV 绑定（只有一个 KV 时可省略配置）
+#   2. 否则自动探测 env 中的 KV 绑定（排除带 fetch 的 Fetcher 绑定，
+#      如 [assets] 的静态资产绑定）
 #
 # [[kv_namespaces]]
 # binding = "RiNG"
 # id = "your-kv-namespace-id"
 #
 # [vars]
-# KV_BINDING = "RiNG"   # 可选；只有一个 KV 绑定时可省略
+# KV_BINDING = "RiNG"   # 建议始终显式设置；自动探测只是兜底
 
 # ── Pastebin 管理员口令（使用 Pastebin 时必须，用 secret 设置） ──
 # 登录管理界面、创建和删除 memo 共用这一条口令。

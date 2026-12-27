@@ -6,8 +6,14 @@
 //   2. 自动探测 env 中唯一的 KV 命名空间绑定
 // 两者都没有时返回 null，由调用方决定是否降级（DDNS 可降级到内存，Pastebin 不行）。
 //
-// 判定特征是同时具备 get / getWithMetadata / put / delete / list：
-// getWithMetadata 可以把 KV 与 R2（同样有 get / put / delete / list）区分开。
+// 判定特征：
+//   - 具备 get / getWithMetadata / put / delete / list：
+//     getWithMetadata 可以把 KV 与 R2（同样有 get / put / delete / list）区分开。
+//   - 不具备 fetch：
+//     Fetcher 类绑定（[assets] 的静态资产绑定、service binding 等）现在同样
+//     挂着 get / put / delete / list（2025-09 的 workerd 起如此，曾导致
+//     "Multiple KV bindings found (RiNG, ASSETS)"），而 KV 命名空间没有 fetch，
+//     以此排除。若日后 KV 也加了 fetch，请改用 [vars] KV_BINDING 显式指定。
 
 function isKVNamespace(value) {
   return (
@@ -17,7 +23,8 @@ function isKVNamespace(value) {
     typeof value.getWithMetadata === "function" &&
     typeof value.put === "function" &&
     typeof value.delete === "function" &&
-    typeof value.list === "function"
+    typeof value.list === "function" &&
+    typeof value.fetch !== "function"
   );
 }
 
