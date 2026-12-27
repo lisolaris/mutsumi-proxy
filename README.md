@@ -22,11 +22,11 @@
 
 ### Pastebin 文本分享
 
-通过 KV 存储文本，支持自定义或随机 slug，可选的读取口令由管理员在创建时设置。
+通过 KV 存储文本，支持 1–10 位自定义或自动生成的 10 位不重复提取码、代码语法高亮（highlight.js，默认纯文本），可选的读取口令由管理员在创建时设置。
 
 | 路径 | 说明 |
 |------|------|
-| `/pastebin` | 取回主界面：输入 slug 与可选口令 |
+| `/pastebin` | 取回主界面：输入提取码与可选口令 |
 | `/pastebin/admin` | 管理界面：登录后可创建、覆盖、查看列表、删除 |
 | `/p/<slug>` | 分享链接，有口令时显示口令表单 |
 | `/p/<slug>?raw=1` | 返回 `text/plain` |
@@ -82,10 +82,10 @@
 curl -H "Authorization: Bearer <token>" \
   "https://<workers.domain>/ddns/update/my-subdomain"
 
-# 读取无口令的 memo
+# 读取无口令的内容
 curl "https://<workers.domain>/p/<slug>?raw=1"
 
-# 读取有口令的 memo
+# 读取有口令的内容
 curl -X POST -d "password=<paste-password>" \
   "https://<workers.domain>/p/<slug>?raw=1"
 ```

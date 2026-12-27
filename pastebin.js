@@ -1,19 +1,19 @@
-// Pastebin：可选口令保护的文本分享
+// 文本分享（Pastebin）：可选口令保护的文本分享
 //
 // 存储（KV）：
 //   key      = paste:<slug>
-//   value    = 原文
-//   metadata = { t: 标题, c: 创建时间, u: 更新时间, p: 是否有口令, s: salt, h: hash }
+//   value    = 正文
+//   metadata = { t: 标题, l: 语言, c: 创建时间, u: 更新时间, p: 是否有口令, s: salt, h: hash }
 //
 // 路由：
-//   GET  /pastebin                              取回主界面（slug + 可选口令）
+//   GET  /pastebin                              取回主界面（提取码 + 可选口令）
 //   POST /pastebin                              校验口令后渲染内容
 //   GET  /pastebin/admin                        管理界面（无会话时显示登录表单）
 //   POST /pastebin/admin                        登录 / 创建 / 删除 / 退出
 //   GET  /pastebin/admin?confirm_delete=<slug>  删除确认页
 //   GET  /p/<slug>                              分享链接（有口令时显示口令表单）
 //   POST /p/<slug>                              校验口令后渲染内容
-//   GET  /p/<slug>?raw=1                        纯文本
+//   GET  /p/<slug>?raw=1                        原始纯文本
 //
 // 口令说明：KV 中的原文并未加密，口令只用于限制读取入口。因此口令校验用
 // 加盐 SHA-256 + 失败延迟，而不是 PBKDF2——前者不会把 Worker 的 CPU 配额
@@ -24,13 +24,53 @@ import { resolveKV } from "./kv.js";
 const KV_PREFIX = "paste:";
 const MAX_CONTENT_BYTES = 1024 * 1024; // 1 MiB
 const MAX_TITLE_CHARS = 100;
-const SLUG_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const RANDOM_SLUG_LENGTH = 8;
+const SLUG_RE = /^[A-Za-z0-9_-]{1,10}$/;
+const LEGACY_SLUG_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const RANDOM_SLUG_LENGTH = 10;
 const SESSION_COOKIE = "pb_session";
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
 const FAILURE_DELAY_MS = 400;
-const PAGE_CSP =
+const HLJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1";
+const BASE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const DEFAULT_LANG = "plaintext";
+const LANGUAGES = [
+  ["plaintext", "纯文本"],
+  ["bash", "Bash / Shell"],
+  ["c", "C"],
+  ["cpp", "C++"],
+  ["csharp", "C#"],
+  ["css", "CSS"],
+  ["diff", "Diff"],
+  ["go", "Go"],
+  ["graphql", "GraphQL"],
+  ["xml", "HTML / XML"],
+  ["ini", "INI / TOML"],
+  ["java", "Java"],
+  ["javascript", "JavaScript"],
+  ["json", "JSON"],
+  ["kotlin", "Kotlin"],
+  ["less", "Less"],
+  ["lua", "Lua"],
+  ["makefile", "Makefile"],
+  ["markdown", "Markdown"],
+  ["objectivec", "Objective-C"],
+  ["perl", "Perl"],
+  ["php", "PHP"],
+  ["python", "Python"],
+  ["r", "R"],
+  ["ruby", "Ruby"],
+  ["rust", "Rust"],
+  ["scss", "SCSS"],
+  ["shell", "Shell 会话"],
+  ["sql", "SQL"],
+  ["swift", "Swift"],
+  ["typescript", "TypeScript"],
+  ["vbnet", "VB.NET"],
+  ["wasm", "WebAssembly"],
+  ["yaml", "YAML"],
+];
+const LANG_LABELS = new Map(LANGUAGES);
 
 const encoder = new TextEncoder();
 
@@ -50,7 +90,7 @@ export async function handleRequest(request, env) {
   if (!kv) {
     return errorPage(
       500,
-      "找不到 KV 绑定：请绑定 KV 命名空间，或设置 KV_BINDING 指定 binding 名。"
+      "找不到存储绑定：请绑定 KV 命名空间，或设置 KV_BINDING 指定绑定名。"
     );
   }
 
@@ -69,7 +109,7 @@ export async function handleRequest(request, env) {
 
     if (path.startsWith("/p/")) {
       const slug = path.slice(3);
-      if (!SLUG_RE.test(slug)) return errorPage(404, "Not Found");
+      if (!LEGACY_SLUG_RE.test(slug)) return errorPage(404, "未找到对应的内容");
       if (method === "GET") return viewPaste(kv, slug, url);
       if (method === "POST") return viewPasteWithPassword(request, kv, slug, url);
       return methodNotAllowed("GET, POST");
@@ -77,10 +117,10 @@ export async function handleRequest(request, env) {
   } catch (e) {
     if (e instanceof HttpError) return errorPage(e.status, e.message);
     console.error("[pastebin]", e);
-    return errorPage(500, "Internal Error");
+    return errorPage(500, "服务器内部错误");
   }
 
-  return errorPage(404, "Not Found");
+  return errorPage(404, "未找到页面");
 }
 
 // ── 取回 ─────────────────────────────────────────────────
@@ -92,14 +132,14 @@ async function openPaste(request, kv) {
 
   if (!SLUG_RE.test(slug)) {
     return renderLookupPage({
-      error: "slug 只能包含字母、数字、下划线和短横线（1–64 位）",
+      error: "提取码只能包含字母、数字、下划线和短横线（1–10 位）",
       slug,
     });
   }
 
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
   if (value == null) {
-    return renderLookupPage({ error: "没有找到这个 memo", slug });
+    return renderLookupPage({ error: "没有找到对应的内容", slug });
   }
 
   if (metadata?.p && !(await verifyPassword(password, metadata))) {
@@ -113,13 +153,13 @@ async function openPaste(request, kv) {
 async function viewPaste(kv, slug, url) {
   const raw = url.searchParams.get("raw") === "1";
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (value == null) return errorPage(404, "Not Found");
+  if (value == null) return errorPage(404, "未找到对应的内容");
 
   if (metadata?.p) {
     if (raw) {
       return rawResponse(
         401,
-        `Password required. POST the password to /p/${slug}?raw=1\n`
+        `需要口令：请通过 POST 请求向 /p/${slug}?raw=1 提交 password 参数\n`
       );
     }
     return renderUnlockPage(slug, false);
@@ -134,7 +174,7 @@ async function viewPasteWithPassword(request, kv, slug, url) {
   const password = String(form.get("password") || "");
 
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (value == null) return errorPage(404, "Not Found");
+  if (value == null) return errorPage(404, "未找到对应的内容");
 
   if (metadata?.p && !(await verifyPassword(password, metadata))) {
     await delay(FAILURE_DELAY_MS);
@@ -149,14 +189,14 @@ async function viewPasteWithPassword(request, kv, slug, url) {
 async function adminPage(request, env, kv, url) {
   const adminPassword = getAdminPassword(env);
   if (!adminPassword) {
-    return errorPage(500, "PASTEBIN_ADMIN_PASSWORD is not configured");
+    return errorPage(500, "未配置管理员口令（PASTEBIN_ADMIN_PASSWORD）");
   }
 
   if (!(await isAdmin(request, adminPassword))) return renderLoginPage();
 
   const confirm = url.searchParams.get("confirm_delete");
   if (confirm) {
-    if (!SLUG_RE.test(confirm)) return errorPage(400, "Invalid slug");
+    if (!LEGACY_SLUG_RE.test(confirm)) return errorPage(400, "无效的提取码");
     return renderConfirmDeletePage(confirm);
   }
 
@@ -169,7 +209,7 @@ async function adminPage(request, env, kv, url) {
 async function adminAction(request, env, kv) {
   const adminPassword = getAdminPassword(env);
   if (!adminPassword) {
-    return errorPage(500, "PASTEBIN_ADMIN_PASSWORD is not configured");
+    return errorPage(500, "未配置管理员口令（PASTEBIN_ADMIN_PASSWORD）");
   }
 
   const form = await readForm(request);
@@ -197,54 +237,59 @@ async function adminAction(request, env, kv) {
   if (action === "create") return createPaste(form, kv);
   if (action === "delete") return deletePaste(form, kv);
 
-  return errorPage(400, "Unknown action");
+  return errorPage(400, "未知操作");
 }
 
 async function createPaste(form, kv) {
   const content = String(form.get("content") ?? "");
   const titleInput = String(form.get("title") ?? "").trim();
-  let slug = String(form.get("slug") ?? "").trim();
+  const slug = String(form.get("slug") ?? "").trim();
+  const lang = normalizeLang(form.get("lang"));
   const password = String(form.get("password") ?? "");
   const overwrite = form.get("overwrite") != null;
   const clearPassword = form.get("clear_password") != null;
 
-  const values = { slug, title: titleInput, content, overwrite, clearPassword };
+  const values = {
+    slug,
+    title: titleInput,
+    lang,
+    content,
+    overwrite,
+    clearPassword,
+  };
 
-  if (!content.trim()) return adminError(kv, "内容不能为空", values);
+  if (!slug) {
+    return adminError(kv, "提取码不能为空（1–10 位）", values);
+  }
+  if (!SLUG_RE.test(slug)) {
+    return adminError(
+      kv,
+      "提取码只能包含字母、数字、下划线和短横线（1–10 位）",
+      values
+    );
+  }
+  if (!content.trim()) return adminError(kv, "正文不能为空", values);
   if (encoder.encode(content).length > MAX_CONTENT_BYTES) {
     return adminError(
       kv,
-      `内容超过 ${MAX_CONTENT_BYTES / 1024 / 1024} MiB 上限`,
+      `正文超过 ${MAX_CONTENT_BYTES / 1024 / 1024} MiB 上限`,
       values
     );
   }
 
-  let previous = null;
-  if (slug) {
-    if (!SLUG_RE.test(slug)) {
-      return adminError(
-        kv,
-        "slug 只能包含字母、数字、下划线和短横线（1–64 位）",
-        values
-      );
-    }
-    previous = await kv.getWithMetadata(KV_PREFIX + slug);
-    if (previous.value != null && !overwrite) {
-      return adminError(
-        kv,
-        `slug「${slug}」已存在；如需覆盖，请勾选「覆盖已有条目」`,
-        values
-      );
-    }
-  } else {
-    slug = await generateSlug(kv);
-    if (!slug) return adminError(kv, "生成随机 slug 失败，请重试", values);
-    values.slug = slug;
+  const previous = await kv.getWithMetadata(KV_PREFIX + slug);
+  if (previous.value != null && !overwrite) {
+    return adminError(
+      kv,
+      `提取码「${slug}」已存在；如需覆盖，请勾选「覆盖已有内容」`,
+      values
+    );
   }
 
   const now = Date.now();
   const metadata = {
     t: (titleInput || firstLine(content) || slug).slice(0, MAX_TITLE_CHARS),
+    l: lang,
     c: previous?.metadata?.c || now,
     u: now,
     p: false,
@@ -271,7 +316,7 @@ async function createPaste(form, kv) {
 
 async function deletePaste(form, kv) {
   const slug = String(form.get("slug") || "").trim();
-  if (!SLUG_RE.test(slug)) return errorPage(400, "Invalid slug");
+  if (!LEGACY_SLUG_RE.test(slug)) return errorPage(400, "无效的提取码");
   await kv.delete(KV_PREFIX + slug);
   return redirect(
     `/pastebin/admin?ok=deleted&slug=${encodeURIComponent(slug)}`
@@ -288,6 +333,7 @@ async function listPastes(kv) {
       items.push({
         slug: key.name.slice(KV_PREFIX.length),
         title: meta.t || key.name.slice(KV_PREFIX.length),
+        lang: normalizeLang(meta.l),
         created: meta.c || 0,
         updated: meta.u || 0,
         protected: !!meta.p,
@@ -300,9 +346,10 @@ async function listPastes(kv) {
   return items;
 }
 
-async function generateSlug(kv) {
-  for (let i = 0; i < 5; i++) {
+async function generateSlug(kv, knownSlugs = null) {
+  for (let i = 0; i < 10; i++) {
     const slug = randomSlug();
+    if (knownSlugs && knownSlugs.has(slug)) continue;
     const existing = await kv.get(KV_PREFIX + slug);
     if (existing == null) return slug;
   }
@@ -312,10 +359,25 @@ async function generateSlug(kv) {
 function randomSlug() {
   const alphabet =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-  const bytes = crypto.getRandomValues(new Uint8Array(RANDOM_SLUG_LENGTH));
+  const limit = 256 - (256 % alphabet.length);
   let out = "";
-  for (const b of bytes) out += alphabet[b % alphabet.length];
+  while (out.length < RANDOM_SLUG_LENGTH) {
+    const bytes = crypto.getRandomValues(
+      new Uint8Array(RANDOM_SLUG_LENGTH * 2)
+    );
+    for (const b of bytes) {
+      if (b < limit) {
+        out += alphabet[b % alphabet.length];
+        if (out.length === RANDOM_SLUG_LENGTH) break;
+      }
+    }
+  }
   return out;
+}
+
+function normalizeLang(value) {
+  const lang = typeof value === "string" ? value.trim() : "";
+  return LANG_LABELS.has(lang) ? lang : DEFAULT_LANG;
 }
 
 // ── 认证 / 口令 ──────────────────────────────────────────
@@ -415,11 +477,11 @@ async function readForm(request) {
     !type.includes("application/x-www-form-urlencoded") &&
     !type.includes("multipart/form-data")
   ) {
-    throw new HttpError(415, "Unsupported Media Type");
+    throw new HttpError(415, "不支持的请求格式");
   }
   const declared = parseInt(request.headers.get("Content-Length") || "0", 10);
   if (declared > MAX_CONTENT_BYTES + 64 * 1024) {
-    throw new HttpError(413, "Request body too large");
+    throw new HttpError(413, "请求内容过大");
   }
   return request.formData();
 }
@@ -442,6 +504,12 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function randomNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return b64Encode(bytes);
+}
+
 function b64Encode(bytes) {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
@@ -462,7 +530,7 @@ function b64urlEncode(bytes) {
     .replace(/=+$/, "");
 }
 
-function htmlResponse(html, status = 200) {
+function htmlResponse(html, status = 200, csp = BASE_CSP) {
   return new Response(html, {
     status,
     headers: {
@@ -471,7 +539,7 @@ function htmlResponse(html, status = 200) {
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
       "X-Robots-Tag": "noindex, nofollow",
-      "Content-Security-Policy": PAGE_CSP,
+      "Content-Security-Policy": csp,
     },
   });
 }
@@ -501,7 +569,7 @@ function redirect(location, extraHeaders = {}) {
 }
 
 function methodNotAllowed(allow) {
-  return new Response("Method Not Allowed", {
+  return new Response("不允许的请求方法", {
     status: 405,
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
@@ -516,9 +584,9 @@ function errorPage(status, message) {
   <main class="card">
     <h1>${status}</h1>
     <p class="muted">${escapeHtml(message)}</p>
-    <p><a href="/pastebin">返回 pastebin</a></p>
+    <p><a href="/pastebin">返回取回页</a></p>
   </main>`;
-  return htmlResponse(page(`${status} · pastebin`, body), status);
+  return htmlResponse(page(`${status} · 文本分享`, body), status);
 }
 
 // ── 页面 ─────────────────────────────────────────────────
@@ -531,47 +599,54 @@ body{margin:0;min-height:100vh;padding:40px 16px 72px;background:var(--bg);color
 .card{width:100%;max-width:640px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 28px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .card.wide{max-width:880px}
 h1{font-size:22px;margin:0 0 6px;letter-spacing:-.01em}
-h2{font-size:12px;margin:28px 0 12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+h2{font-size:12px;margin:28px 0 12px;color:var(--muted);letter-spacing:.04em}
 p{margin:0 0 16px}
 .muted{color:var(--muted)}
 .error{color:var(--danger);margin:0}
 .ok{color:var(--ok);margin:0 0 12px}
 .stack{display:flex;flex-direction:column;gap:14px}
 label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--muted)}
-input,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:14px}
-input:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+input,select,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:14px}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
 textarea{resize:vertical;min-height:180px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55}
 button{padding:10px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
 button.link{background:none;color:var(--muted);padding:4px;font-weight:400}
 button.danger{background:var(--danger)}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
+.sublink{margin:16px 0 0;text-align:center;font-size:13px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .checks{display:flex;gap:18px;flex-wrap:wrap}
 label.check{flex-direction:row;align-items:center;gap:8px;font-size:13px}
 label.check input{width:auto}
 pre.content{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:16px;margin:18px 0 0;max-height:70vh;overflow:auto;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}
+pre.content.code{white-space:pre;word-break:normal}
+pre.content code{display:block;font:inherit}
+pre.content code.hljs{background:transparent;padding:0;overflow-x:visible}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
-th{font-size:11px;color:var(--muted);font-weight:500;text-transform:uppercase;letter-spacing:.06em}
+th{font-size:11px;color:var(--muted);font-weight:500;letter-spacing:.04em}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 a.danger{color:var(--danger)}
 .hint{font-size:12px;color:var(--muted);margin-top:12px}
 .corner{position:fixed;right:18px;bottom:14px;font-size:13px;color:var(--muted)}
+.corner a{color:var(--muted)}
 @media(max-width:560px){.grid2{grid-template-columns:1fr}.card{padding:20px 18px}}
 `;
 
-function page(title, body) {
+function page(title, body, opts = {}) {
+  const headExtra = opts.headExtra || "";
+  const bodyExtra = opts.bodyExtra || "";
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
-<style>${BASE_CSS}</style>
+${headExtra}<style>${BASE_CSS}</style>
 </head>
-<body>${body}</body>
+<body>${body}${bodyExtra}</body>
 </html>`;
 }
 
@@ -581,41 +656,61 @@ function renderLookupPage(opts = {}) {
     : "";
   const body = `
   <main class="card">
-    <h1>取回 memo</h1>
-    <p class="muted">输入 slug；如果这条 memo 设置了口令，再输入口令。</p>
+    <h1>取回内容</h1>
+    <p class="muted">输入提取码；如果该内容设置了口令，请一并输入。</p>
     <form method="post" action="/pastebin" class="stack">
-      <label>slug
-        <input name="slug" value="${escapeHtml(opts.slug || "")}" autocomplete="off" autofocus required>
+      <label>提取码
+        <input name="slug" value="${escapeHtml(opts.slug || "")}" maxlength="10" autocomplete="off" autofocus required>
       </label>
       <label>口令（可选）
         <input name="password" type="password" autocomplete="current-password">
       </label>
       ${error}
-      <button type="submit">打开</button>
+      <button type="submit">取回</button>
     </form>
-  </main>
-  <a class="corner" href="/pastebin/admin">管理</a>`;
-  return htmlResponse(page("取回 memo · pastebin", body));
+    <p class="sublink"><a href="/pastebin/admin">管理页面</a></p>
+  </main>`;
+  return htmlResponse(page("取回内容 · 文本分享", body));
 }
 
 function renderPastePage(slug, content, metadata) {
   const title = metadata?.t || slug;
-  // 受保护的 memo 无法通过 GET 取 raw（需要 POST 口令），不展示该链接
+  const lang = normalizeLang(metadata?.l);
+  const langLabel = LANG_LABELS.get(lang) || "纯文本";
+  const nonce = randomNonce();
+  // 受保护的内容无法通过 GET 取原始文本（需要 POST 口令），不展示该链接
   const corner = metadata?.p
-    ? `<a class="corner" href="/pastebin">pastebin</a>`
-    : `<a class="corner" href="/p/${encodeURIComponent(slug)}?raw=1">原始文本</a>`;
+    ? `<div class="corner"><a href="/pastebin">返回取回页</a></div>`
+    : `<div class="corner"><a href="/p/${encodeURIComponent(slug)}?raw=1">原始文本</a> · <a href="/pastebin">返回取回页</a></div>`;
+  const preClass = lang === DEFAULT_LANG ? "content" : "content code";
   const body = `
   <main class="card wide">
     <div class="row">
       <div>
         <h1>${escapeHtml(title)}</h1>
-        <p class="muted">slug <code>${escapeHtml(slug)}</code> · 更新于 ${fmtTime(metadata?.u)}</p>
+        <p class="muted">提取码 <code>${escapeHtml(slug)}</code> · ${escapeHtml(langLabel)} · 更新于 ${fmtTime(metadata?.u)}</p>
       </div>
     </div>
-    <pre class="content">${escapeHtml(content)}</pre>
+    <pre class="${preClass}"><code id="paste-code" class="language-${escapeHtml(lang)}">${escapeHtml(content)}</code></pre>
   </main>
   ${corner}`;
-  return htmlResponse(page(`${title} · pastebin`, body));
+  const headExtra = `<link rel="stylesheet" href="${HLJS_CDN}/styles/github.min.css" media="(prefers-color-scheme: light), (prefers-color-scheme: no-preference)">
+<link rel="stylesheet" href="${HLJS_CDN}/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+`;
+  const bodyExtra = `
+<script src="${HLJS_CDN}/highlight.min.js" defer></script>
+<script nonce="${nonce}">
+window.addEventListener("DOMContentLoaded", function () {
+  var el = document.getElementById("paste-code");
+  if (el && window.hljs) hljs.highlightElement(el);
+});
+</script>`;
+  const csp = `default-src 'none'; style-src 'unsafe-inline' https://cdnjs.cloudflare.com; script-src 'nonce-${nonce}' https://cdnjs.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+  return htmlResponse(
+    page(`${title} · 文本分享`, body, { headExtra, bodyExtra }),
+    200,
+    csp
+  );
 }
 
 function renderUnlockPage(slug, raw = false, error = "") {
@@ -623,24 +718,24 @@ function renderUnlockPage(slug, raw = false, error = "") {
   const body = `
   <main class="card">
     <h1>需要口令</h1>
-    <p class="muted">memo <code>${escapeHtml(slug)}</code> 设置了口令。</p>
+    <p class="muted">内容 <code>${escapeHtml(slug)}</code> 设置了口令。</p>
     <form method="post" action="${action}" class="stack">
       <label>口令
         <input name="password" type="password" autocomplete="current-password" autofocus required>
       </label>
       ${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
-      <button type="submit">打开</button>
+      <button type="submit">取回</button>
     </form>
   </main>
-  <a class="corner" href="/pastebin">pastebin</a>`;
-  return htmlResponse(page("需要口令 · pastebin", body));
+  <a class="corner" href="/pastebin">返回取回页</a>`;
+  return htmlResponse(page("需要口令 · 文本分享", body));
 }
 
 function renderLoginPage(error = "") {
   const body = `
   <main class="card">
     <h1>管理登录</h1>
-    <p class="muted">输入管理员口令以管理 memo。</p>
+    <p class="muted">输入管理员口令以管理内容。</p>
     <form method="post" action="/pastebin/admin" class="stack">
       <input type="hidden" name="action" value="login">
       <label>管理员口令
@@ -650,15 +745,15 @@ function renderLoginPage(error = "") {
       <button type="submit">登录</button>
     </form>
   </main>
-  <a class="corner" href="/pastebin">pastebin</a>`;
-  return htmlResponse(page("管理登录 · pastebin", body), error ? 401 : 200);
+  <a class="corner" href="/pastebin">返回取回页</a>`;
+  return htmlResponse(page("管理登录 · 文本分享", body), error ? 401 : 200);
 }
 
 function renderConfirmDeletePage(slug) {
   const body = `
   <main class="card">
     <h1>确认删除</h1>
-    <p>要删除 memo <code>${escapeHtml(slug)}</code> 吗？此操作不可撤销。</p>
+    <p>确定要删除内容 <code>${escapeHtml(slug)}</code> 吗？此操作不可撤销。</p>
     <form method="post" action="/pastebin/admin" class="row">
       <input type="hidden" name="action" value="delete">
       <input type="hidden" name="slug" value="${escapeHtml(slug)}">
@@ -666,19 +761,36 @@ function renderConfirmDeletePage(slug) {
       <a href="/pastebin/admin">取消</a>
     </form>
   </main>`;
-  return htmlResponse(page("确认删除 · pastebin", body));
+  return htmlResponse(page("确认删除 · 文本分享", body));
 }
 
 async function renderAdmin(kv, opts = {}) {
   const items = await listPastes(kv);
+  const hasValues = opts.values != null;
   const v = opts.values || {};
   const banner = adminBanner(opts);
+
+  let slugValue;
+  if (hasValues) {
+    slugValue = v.slug || "";
+  } else {
+    const knownSlugs = new Set(items.map((item) => item.slug));
+    if (opts.slug) knownSlugs.add(opts.slug);
+    slugValue = (await generateSlug(kv, knownSlugs)) || "";
+  }
+
+  const selectedLang = normalizeLang(v.lang);
+  const langOptions = LANGUAGES.map(
+    ([value, label]) =>
+      `<option value="${escapeHtml(value)}"${value === selectedLang ? " selected" : ""}>${escapeHtml(label)}</option>`
+  ).join("");
 
   const rows = items
     .map(
       (item) => `<tr>
         <td><a href="/p/${encodeURIComponent(item.slug)}">${escapeHtml(item.title)}</a></td>
         <td><code>${escapeHtml(item.slug)}</code></td>
+        <td class="muted">${escapeHtml(LANG_LABELS.get(item.lang) || "纯文本")}</td>
         <td class="muted">${fmtTime(item.updated)}</td>
         <td>${item.protected ? "有" : "—"}</td>
         <td><a class="danger" href="/pastebin/admin?confirm_delete=${encodeURIComponent(item.slug)}">删除</a></td>
@@ -688,19 +800,20 @@ async function renderAdmin(kv, opts = {}) {
 
   const list = items.length
     ? `<table>
-        <thead><tr><th>标题</th><th>slug</th><th>更新时间</th><th>口令</th><th></th></tr></thead>
+        <thead><tr><th>标题</th><th>提取码</th><th>语言</th><th>更新时间</th><th>口令</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
-      <p class="hint">列表来自 KV，创建或删除后最长可能有约 60 秒延迟。</p>`
-    : `<p class="muted">还没有任何 memo。</p>`;
+      <p class="hint">列表来自云端存储，创建或删除后最长可能有约 60 秒延迟。</p>`
+    : `<p class="muted">还没有任何内容。</p>`;
 
+  const nonce = randomNonce();
   const body = `
   <main class="card wide">
     <div class="row">
-      <h1>pastebin 管理</h1>
+      <h1>文本分享管理</h1>
       <form method="post" action="/pastebin/admin">
         <input type="hidden" name="action" value="logout">
-        <button type="submit" class="link">退出</button>
+        <button type="submit" class="link">退出登录</button>
       </form>
     </div>
     ${banner}
@@ -708,30 +821,60 @@ async function renderAdmin(kv, opts = {}) {
     <form method="post" action="/pastebin/admin" class="stack">
       <input type="hidden" name="action" value="create">
       <div class="grid2">
-        <label>slug（留空随机）
-          <input name="slug" value="${escapeHtml(v.slug || "")}" placeholder="留空生成 8 位随机 slug" autocomplete="off">
+        <label>提取码（1–10 位）
+          <input id="slug-input" name="slug" value="${escapeHtml(slugValue)}" minlength="1" maxlength="10" pattern="[A-Za-z0-9_-]{1,10}" placeholder="1–10 位字母、数字、下划线或短横线" autocomplete="off" required>
         </label>
         <label>标题（可选）
           <input name="title" value="${escapeHtml(v.title || "")}" placeholder="默认取正文第一行" autocomplete="off">
         </label>
       </div>
-      <label>口令（可选）
-        <input name="password" type="password" autocomplete="new-password" placeholder="留空 = 无口令">
-      </label>
+      <div class="grid2">
+        <label>语言
+          <select name="lang">${langOptions}</select>
+        </label>
+        <label>口令（可选）
+          <input name="password" type="password" autocomplete="new-password" placeholder="留空表示不设口令">
+        </label>
+      </div>
       <div class="checks">
-        <label class="check"><input type="checkbox" name="overwrite"${v.overwrite ? " checked" : ""}> 覆盖已有条目</label>
+        <label class="check"><input type="checkbox" name="overwrite"${v.overwrite ? " checked" : ""}> 覆盖已有内容</label>
         <label class="check"><input type="checkbox" name="clear_password"${v.clearPassword ? " checked" : ""}> 清除原有口令</label>
       </div>
-      <label>内容
+      <label>正文
         <textarea name="content" rows="12" required>${escapeHtml(v.content || "")}</textarea>
       </label>
       <button type="submit">保存</button>
     </form>
-    <h2>已存储的 memo（${items.length}）</h2>
+    <h2>已保存的内容（${items.length}）</h2>
     ${list}
   </main>
-  <a class="corner" href="/pastebin">取回界面</a>`;
-  return htmlResponse(page("管理 · pastebin", body));
+  <a class="corner" href="/pastebin">返回取回页</a>`;
+  const bodyExtra = `
+<script nonce="${nonce}">
+(function () {
+  var el = document.getElementById("slug-input");
+  if (!el) return;
+  var selectOnMouseUp = false;
+  el.addEventListener("focus", function () {
+    selectOnMouseUp = true;
+    el.select();
+  });
+  el.addEventListener("mouseup", function (e) {
+    if (selectOnMouseUp) {
+      e.preventDefault();
+      selectOnMouseUp = false;
+    }
+  });
+  el.addEventListener("keydown", function () {
+    selectOnMouseUp = false;
+  });
+  el.addEventListener("blur", function () {
+    selectOnMouseUp = false;
+  });
+})();
+</script>`;
+  const csp = `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+  return htmlResponse(page("管理 · 文本分享", body, { bodyExtra }), 200, csp);
 }
 
 function adminBanner(opts) {
