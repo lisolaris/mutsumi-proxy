@@ -5,6 +5,7 @@
 import { resolveKV } from "./kv.js";
 
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
+const encoder = new TextEncoder();
 
 // ── 配置解析 ──────────────────────────────────────────────
 
@@ -156,6 +157,9 @@ async function withLock(subdomain, fn) {
     return await fn();
   } finally {
     release();
+    if (_subdomainLocks[subdomain] === next) {
+      delete _subdomainLocks[subdomain];
+    }
   }
 }
 
@@ -167,12 +171,21 @@ function parseBool(value) {
   return ["1", "true", "yes", "on"].includes(String(value).trim().toLowerCase());
 }
 
+// 常量时间字符串比较，避免按字符提前返回泄露前缀
+function timingSafeEqualStr(a, b) {
+  const ab = encoder.encode(String(a));
+  const bb = encoder.encode(String(b));
+  let diff = ab.length ^ bb.length;
+  const len = Math.max(ab.length, bb.length);
+  for (let i = 0; i < len; i++) diff |= (ab[i] || 0) ^ (bb[i] || 0);
+  return diff === 0;
+}
+
 // ── 认证 ──────────────────────────────────────────────────
 
 /**
- * Bearer token 验证 + 子域名权限检查
- * 返回 token 字符串
- * 失败时抛出包含 status/error 的对象
+ * Bearer token 验证 + 子域名权限检查（常量时间比较所有已配置 token）
+ * 返回 { ok, status?, error?, token? }
  */
 function authenticate(authHeader, subdomain, config) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -180,13 +193,20 @@ function authenticate(authHeader, subdomain, config) {
   }
 
   const token = authHeader.slice(7).trim();
-  const allowed = config.tokens[token];
+  let matchedAllowed = null;
+  for (const [configuredToken, allowed] of Object.entries(config.tokens)) {
+    if (timingSafeEqualStr(token, configuredToken)) {
+      matchedAllowed = allowed;
+    }
+  }
 
-  if (!allowed) {
+  if (!matchedAllowed) {
     return { ok: false, status: 401, error: "Unauthorized" };
   }
 
-  const allowedList = Array.isArray(allowed) ? allowed : [allowed];
+  const allowedList = Array.isArray(matchedAllowed)
+    ? matchedAllowed
+    : [matchedAllowed];
   if (!allowedList.includes(subdomain)) {
     return { ok: false, status: 403, error: "Forbidden" };
   }
@@ -221,18 +241,67 @@ function resolveClientIP(request, explicitIP) {
   return null;
 }
 
+function isValidIPv4(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  for (let i = 1; i <= 4; i++) {
+    const part = m[i];
+    if (part.length > 1 && part.startsWith("0")) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isValidIPv6(ip) {
+  if (!ip || !ip.includes(":") || ip.includes(":::")) return false;
+  const halves = ip.split("::");
+  if (halves.length > 2) return false;
+  const parseSide = (side) => (side === "" ? [] : side.split(":"));
+  const left = parseSide(halves[0]);
+  const right = halves.length === 2 ? parseSide(halves[1]) : [];
+
+  // 支持末尾 IPv4 映射形式（如 ::ffff:192.0.2.1）
+  let ipv4Tail = 0;
+  const targetSide = halves.length === 2 && right.length > 0 ? right : left;
+  if (targetSide.length > 0 && targetSide[targetSide.length - 1].includes(".")) {
+    const last = targetSide.pop();
+    if (!isValidIPv4(last)) return false;
+    ipv4Tail = 2;
+  }
+
+  const allGroups = left.concat(right);
+  for (const g of allGroups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false;
+  }
+  const totalGroups = allGroups.length + ipv4Tail;
+  return halves.length === 2 ? totalGroups < 8 : totalGroups === 8;
+}
+
 /**
- * 验证 IP 与记录类型匹配
+ * 验证 IP 格式合法且与记录类型匹配
  */
 function validateIPForRecordType(ip, recordType) {
-  const isIPv6 = ip.includes(":");
-  if (recordType === "A" && isIPv6) {
-    return { ok: false, error: "IPv6 address is not valid for A record" };
+  const trimmed = String(ip || "").trim();
+  if (recordType === "A") {
+    if (isValidIPv6(trimmed)) {
+      return { ok: false, error: "IPv6 address is not valid for A record" };
+    }
+    if (!isValidIPv4(trimmed)) {
+      return { ok: false, error: "Invalid IPv4 address" };
+    }
+    return { ok: true };
   }
-  if (recordType === "AAAA" && !isIPv6) {
-    return { ok: false, error: "IPv4 address is not valid for AAAA record" };
+  if (recordType === "AAAA") {
+    if (isValidIPv4(trimmed)) {
+      return { ok: false, error: "IPv4 address is not valid for AAAA record" };
+    }
+    if (!isValidIPv6(trimmed)) {
+      return { ok: false, error: "Invalid IPv6 address" };
+    }
+    return { ok: true };
   }
-  return { ok: true };
+  return { ok: false, error: `Unsupported record type: ${recordType}` };
 }
 
 // ── Cloudflare API ────────────────────────────────────────
@@ -260,18 +329,19 @@ async function updateDNSRecord(apiToken, zoneId, record, ip) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
     });
   } catch (e) {
     throw new Error(`Cloudflare API request failed: ${e.message}`);
   }
 
+  const rawText = await resp.text();
   let body;
   try {
-    body = await resp.json();
-  } catch (e) {
-    const text = await resp.text().catch(() => "");
+    body = JSON.parse(rawText);
+  } catch {
     throw new Error(
-      `Cloudflare API returned non-JSON response: ${text.slice(0, 1024)}`
+      `Cloudflare API returned non-JSON response (HTTP ${resp.status}): ${rawText.slice(0, 1024)}`
     );
   }
 
@@ -297,6 +367,20 @@ async function updateDNSRecord(apiToken, zoneId, record, ip) {
  *   POST /ddns/update/<subdomain>[?ip=...][&force=true]
  */
 export async function handleRequest(request, env) {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "POST") {
+    return new Response(
+      JSON.stringify({ success: false, error: "Method Not Allowed" }),
+      {
+        status: 405,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          Allow: "GET, POST",
+        },
+      }
+    );
+  }
+
   const url = new URL(request.url);
 
   // ── 从路径提取子域名 ──────────────────────────────────
@@ -415,6 +499,7 @@ export async function handleRequest(request, env) {
     try {
       result = await updateDNSRecord(apiToken, zoneId, record, currentIP);
     } catch (e) {
+      console.error(`[ddns] update failed for ${subdomain}:`, e && e.message);
       return new Response(
         JSON.stringify({ success: false, error: "Cloudflare API request failed" }),
         { status: 502, headers: { "Content-Type": "application/json; charset=utf-8" } }
