@@ -5,8 +5,6 @@ import { handleRequest as shdoclcHandler, notFoundPage as shdoclcNotFound } from
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const css_paths = ["/bing.css", "/bing-no-logo.css", "/bing-no-logo-search.css"]
-
 
     // / 站点能力页（GitHub README 主题，静态资产: assets/home.html）
     if (url.pathname === "/") {
@@ -26,17 +24,30 @@ export default {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "public, max-age=3600",
-          "Content-Security-Policy": "img-src 'self' https://s3.sorali.org"
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy":
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https://s3.sorali.org; base-uri 'none'; frame-ancestors 'none'"
         }
       });
     }
 
-    // favicon: 代理返回，避免跨域 CSP 问题
+    // favicon: 代理返回并利用边缘缓存，失败时优雅返回 404
     if (url.pathname === "/favicon.ico") {
-      const resp = await fetch("https://s3.sorali.org/image/cucumber.ico");
-      const newResp = new Response(resp.body, resp);
-      newResp.headers.set("Cache-Control", "public, max-age=2592000, immutable");
-      return newResp;
+      try {
+        const resp = await fetch("https://s3.sorali.org/image/cucumber.ico", {
+          cf: { cacheTtl: 86400, cacheEverything: true },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!resp.ok) {
+          return new Response(null, { status: 404 });
+        }
+        const headers = new Headers();
+        headers.set("Content-Type", resp.headers.get("Content-Type") || "image/x-icon");
+        headers.set("Cache-Control", "public, max-age=2592000, immutable");
+        return new Response(resp.body, { status: 200, headers });
+      } catch {
+        return new Response(null, { status: 404 });
+      }
     }
 
 
@@ -53,57 +64,95 @@ export default {
 
 // 检查是否匹配代理路径
 if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) {
-    
-    // 1. 动态安全地提取目标 URL
+    const origin = request.headers.get("Origin");
+
+    // 可选 Origin 白名单（在 wrangler.toml [vars] 设置 CORS_ALLOWED_ORIGINS，逗号分隔）
+    if (env.CORS_ALLOWED_ORIGINS) {
+        const allowed = String(env.CORS_ALLOWED_ORIGINS)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        if (allowed.length > 0 && (!origin || !allowed.includes(origin))) {
+            return new Response("Origin not allowed", { status: 403 });
+        }
+    }
+
+    const corsHeaders = buildCorsHeaders(request, origin);
+
+    // 1. 安全提取目标 URL（使用 indexOf 避免目标 URL 内含 /cors/ 时被 split 截断）
     const prefix = url.pathname.startsWith("/api/cors/") ? "/api/cors/" : "/cors/";
-    const targetUrlString = url.toString().split(prefix)[1];
+    const prefixIdx = url.href.indexOf(prefix);
+    const targetUrlString = prefixIdx >= 0 ? url.href.slice(prefixIdx + prefix.length) : "";
 
     let targetUrl;
     try {
         targetUrl = new URL(targetUrlString);
-    } catch (e) {
-        return new Response("Invalid URL after proxy prefix", { status: 400 });
+    } catch {
+        return new Response("Invalid URL after proxy prefix", { status: 400, headers: corsHeaders });
     }
 
-    // 2. 完善 OPTIONS 预检请求响应
+    if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+        return new Response("Only http and https URLs are allowed", { status: 400, headers: corsHeaders });
+    }
+
+    if (isBlockedProxyHost(targetUrl.hostname, url.hostname)) {
+        return new Response("Target host is not allowed", { status: 403, headers: corsHeaders });
+    }
+
+    // 2. OPTIONS 预检请求响应
     if (request.method === "OPTIONS") {
-        return new Response(null, {
-            status: 204,
-            headers: {
-                "Access-Control-Allow-Origin": request.headers.get("Origin") || "*",
-                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
-                // 动态允许前端请求带过来的所有自定义 Headers
-                "Access-Control-Allow-Headers": request.headers.get("Access-Control-Request-Headers") || "*",
-                "Access-Control-Max-Age": "86400",
-                "Access-Control-Allow-Credentials": "true"
-            }
-        });
+        return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    // 3. 构建代理请求参数
+    // 3. 构建代理请求参数，剥离敏感/站点级请求头
     const requestHeaders = new Headers(request.headers);
-    requestHeaders.delete("host");
+    for (const key of [...requestHeaders.keys()]) {
+        const lower = key.toLowerCase();
+        if (
+            lower === "host" ||
+            lower === "cookie" ||
+            lower === "x-real-ip" ||
+            lower.startsWith("cf-") ||
+            lower.startsWith("x-forwarded-")
+        ) {
+            requestHeaders.delete(key);
+        }
+    }
 
     const fetchOptions = {
         method: request.method,
         headers: requestHeaders,
-        redirect: 'follow'
+        redirect: "follow",
+        signal: AbortSignal.timeout(15000)
     };
 
-    // 避坑：仅在非 GET/HEAD 请求时才挂载 body
+    // 仅在非 GET/HEAD 请求时挂载 body
     if (request.method !== "GET" && request.method !== "HEAD") {
         fetchOptions.body = request.body;
     }
 
-    // 执行代理请求
-    const resp = await fetch(targetUrl, fetchOptions);
+    // 执行代理请求（捕获上游网络/超时异常，返回 502）
+    let resp;
+    try {
+        resp = await fetch(targetUrl, fetchOptions);
+    } catch (e) {
+        console.error("[cors] upstream fetch failed:", e && e.message);
+        return new Response("Upstream request failed", { status: 502, headers: corsHeaders });
+    }
 
-    // 4. 包装响应，重写并补全 CORS 头
+    // 4. 包装响应，补全规范兼容的 CORS 头
     const newHeaders = new Headers(resp.headers);
-    newHeaders.set("Access-Control-Allow-Origin", request.headers.get("Origin") || "*");
-    newHeaders.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD");
-    newHeaders.set("Access-Control-Allow-Headers", request.headers.get("Access-Control-Request-Headers") || "*");
-    newHeaders.set("Access-Control-Max-Age", "86400");
+    for (const [k, v] of corsHeaders.entries()) {
+        if (k.toLowerCase() === "vary") {
+            const existing = newHeaders.get("Vary");
+            if (!existing) newHeaders.set("Vary", v);
+            else if (!existing.toLowerCase().includes(v.toLowerCase())) {
+                newHeaders.set("Vary", `${existing}, ${v}`);
+            }
+        } else {
+            newHeaders.set(k, v);
+        }
+    }
 
     return new Response(resp.body, {
         status: resp.status,
@@ -233,6 +282,46 @@ if (url.pathname.startsWith("/cors/") || url.pathname.startsWith("/api/cors/")) 
     return shdoclcNotFound(request, env);
   }
 };
+
+// 构建符合规范的 CORS 响应头（有 Origin 时回显并允许 credentials + Vary: Origin；无 Origin 时仅用 *）
+function buildCorsHeaders(request, origin) {
+  const headers = new Headers();
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
+  headers.set(
+    "Access-Control-Allow-Headers",
+    request.headers.get("Access-Control-Request-Headers") || "*"
+  );
+  headers.set("Access-Control-Max-Age", "86400");
+  if (origin) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Credentials", "true");
+    headers.set("Vary", "Origin");
+  } else {
+    headers.set("Access-Control-Allow-Origin", "*");
+  }
+  return headers;
+}
+
+// 拦截自环请求、回环地址与常见内网/链路本地地址
+function isBlockedProxyHost(hostname, selfHostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (selfHostname && host === String(selfHostname).toLowerCase()) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+    return true;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
 
 // 常见 HTTP 状态码对应的状态文本
 function getStatusText(code) {

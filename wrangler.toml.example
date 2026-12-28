@@ -53,5 +53,10 @@ run_worker_first = ["/shdoclc/*"]
 # KV_BINDING = "RiNG"   # 建议始终显式设置；自动探测只是兜底
 
 # ── Pastebin 管理员口令（使用 Pastebin 时必须，用 secret 设置） ──
-# 登录管理界面、创建和删除 memo 共用这一条口令。
+# 登录管理界面、创建和删除内容共用这一条口令。
 # npx wrangler secret put PASTEBIN_ADMIN_PASSWORD
+
+# ── CORS 代理 Origin 白名单（可选，逗号分隔） ──────────────────
+# 设置后仅允许列出的 Origin 调用 /cors/* 与 /api/cors/*；留空则允许所有来源。
+# [vars]
+# CORS_ALLOWED_ORIGINS = "https://example.com,https://app.example.com"
