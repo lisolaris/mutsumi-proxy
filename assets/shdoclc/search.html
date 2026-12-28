@@ -17,7 +17,7 @@ input.go {font: 10pt verdana}
 #status {color: #666666}
 #footer {color: #666666; font: 9pt/12pt verdana}
 </style>
-<meta HTTP-EQUIV="Content-Type" Content="text-html; charset=Windows-1252">
+<meta charset="utf-8">
 <title>Wiby Search - the vintage web</title>
 </head>
 
@@ -63,11 +63,16 @@ function esc(s) {
   });
 }
 
+function safeHttpUrl(u) {
+  var s = String(u || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
 function render(data) {
   var status = document.getElementById("status");
   var box = document.getElementById("results");
   if (data.error) {
-    status.innerHTML = " " + esc(data.error);
+    status.innerHTML = "&#128543; " + esc(data.error);
     return;
   }
   if (!data.results.length) {
@@ -78,8 +83,12 @@ function render(data) {
   var html = "";
   for (var i = 0; i < data.results.length; i++) {
     var r = data.results[i];
+    var href = safeHttpUrl(r.URL);
+    var titleHtml = href
+      ? "<a href=\"" + esc(href) + "\" target=\"_blank\" rel=\"noopener noreferrer\">" + esc(r.Title) + "</a>"
+      : esc(r.Title);
     html += "<div class=\"result\">"
-      + "<div class=\"rtitle\"><a href=\"" + esc(r.URL) + "\">" + esc(r.Title) + "</a></div>"
+      + "<div class=\"rtitle\">" + titleHtml + "</div>"
       + "<div class=\"rsnippet\">" + esc(r.Snippet) + "</div>"
       + "<div class=\"rurl\">" + esc(r.URL) + "</div>"
       + "</div>";
@@ -93,7 +102,7 @@ function doSearch(q) {
     .then(function (r) { return r.json(); })
     .then(render)
     .catch(function () {
-      document.getElementById("status").innerHTML = " Search is unavailable right now.";
+      document.getElementById("status").innerHTML = "&#128543; Search is unavailable right now.";
     });
 }
 
