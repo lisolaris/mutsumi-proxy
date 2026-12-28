@@ -3,12 +3,13 @@
 // 存储（KV）：
 //   key      = paste:<slug>
 //   value    = 正文
-//   metadata = { t: 标题, l: 语言, c: 创建时间, u: 更新时间, p: 是否有口令, s: salt, h: hash }
+//   metadata = { t: 标题, l: 语言, c: 创建时间, u: 更新时间, e?: 过期时间, b?: 阅后即焚, p: 是否有口令, s?: salt, h?: hash }
 //
 // 路由：
 //   GET  /pastebin                              取回主界面（提取码 + 可选口令）
 //   POST /pastebin                              校验口令后渲染内容
 //   GET  /pastebin/admin                        管理界面（无会话时显示登录表单）
+//   GET  /pastebin/admin?edit=<slug>            管理界面（回填已有条目以编辑）
 //   POST /pastebin/admin                        登录 / 创建 / 删除 / 退出
 //   GET  /pastebin/admin?confirm_delete=<slug>  删除确认页
 //   GET  /p/<slug>                              分享链接（有口令时显示口令表单）
@@ -31,9 +32,24 @@ const SESSION_COOKIE = "pb_session";
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
 const FAILURE_DELAY_MS = 400;
 const HLJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1";
+const HLJS_SRI = {
+  js: "sha384-RH2xi4eIQ/gjtbs9fUXM68sLSi99C7ZWBRX1vDrVv6GQXRibxXLbwO2NGZB74MbU",
+  lightCss:
+    "sha384-eFTL69TLRZTkNfYZOLM+G04821K1qZao/4QLJbet1pP4tcF+fdXq/9CdqAbWRl/L",
+  darkCss:
+    "sha384-wH75j6z1lH97ZOpMOInqhgKzFkAInZPPSPlZpYKYTOqsaizPvhQZmAtLcPKXpLyH",
+};
 const BASE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const DEFAULT_LANG = "plaintext";
+const TTL_OPTIONS = [
+  ["", "永不过期"],
+  ["3600", "1 小时"],
+  ["86400", "1 天"],
+  ["604800", "7 天"],
+  ["2592000", "30 天"],
+];
+const ALLOWED_TTL_VALUES = new Set(TTL_OPTIONS.map(([v]) => v));
 const LANGUAGES = [
   ["plaintext", "纯文本"],
   ["bash", "Bash / Shell"],
@@ -138,7 +154,7 @@ async function openPaste(request, kv) {
   }
 
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (value == null) {
+  if (value == null || isExpired(metadata)) {
     return renderLookupPage({ error: "没有找到对应的内容", slug });
   }
 
@@ -147,13 +163,17 @@ async function openPaste(request, kv) {
     return renderLookupPage({ error: "口令不正确", slug });
   }
 
+  if (metadata?.b) {
+    await kv.delete(KV_PREFIX + slug);
+  }
+
   return renderPastePage(slug, value, metadata);
 }
 
 async function viewPaste(kv, slug, url) {
   const raw = url.searchParams.get("raw") === "1";
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (value == null) return errorPage(404, "未找到对应的内容");
+  if (value == null || isExpired(metadata)) return errorPage(404, "未找到对应的内容");
 
   if (metadata?.p) {
     if (raw) {
@@ -165,6 +185,10 @@ async function viewPaste(kv, slug, url) {
     return renderUnlockPage(slug, false);
   }
 
+  if (metadata?.b) {
+    await kv.delete(KV_PREFIX + slug);
+  }
+
   return raw ? rawResponse(200, value) : renderPastePage(slug, value, metadata);
 }
 
@@ -174,11 +198,15 @@ async function viewPasteWithPassword(request, kv, slug, url) {
   const password = String(form.get("password") || "");
 
   const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (value == null) return errorPage(404, "未找到对应的内容");
+  if (value == null || isExpired(metadata)) return errorPage(404, "未找到对应的内容");
 
   if (metadata?.p && !(await verifyPassword(password, metadata))) {
     await delay(FAILURE_DELAY_MS);
     return renderUnlockPage(slug, raw, "口令不正确");
+  }
+
+  if (metadata?.b) {
+    await kv.delete(KV_PREFIX + slug);
   }
 
   return raw ? rawResponse(200, value) : renderPastePage(slug, value, metadata);
@@ -198,6 +226,32 @@ async function adminPage(request, env, kv, url) {
   if (confirm) {
     if (!LEGACY_SLUG_RE.test(confirm)) return errorPage(400, "无效的提取码");
     return renderConfirmDeletePage(confirm);
+  }
+
+  const edit = url.searchParams.get("edit");
+  if (edit) {
+    if (!LEGACY_SLUG_RE.test(edit)) {
+      return renderAdmin(kv, { error: "无效的提取码" });
+    }
+    const { value, metadata } = await kv.getWithMetadata(KV_PREFIX + edit);
+    if (value == null || isExpired(metadata)) {
+      return renderAdmin(kv, { error: "未找到对应的内容" });
+    }
+    const hasExpiry = !!(metadata?.e && metadata.e > Date.now());
+    return renderAdmin(kv, {
+      editing: edit,
+      existingExpires: hasExpiry ? metadata.e : 0,
+      values: {
+        slug: edit,
+        title: metadata?.t || "",
+        lang: normalizeLang(metadata?.l),
+        ttl: hasExpiry ? "keep" : "",
+        burn: !!metadata?.b,
+        content: value,
+        overwrite: true,
+        clearPassword: false,
+      },
+    });
   }
 
   return renderAdmin(kv, {
@@ -245,14 +299,19 @@ async function createPaste(form, kv) {
   const titleInput = String(form.get("title") ?? "").trim();
   const slug = String(form.get("slug") ?? "").trim();
   const lang = normalizeLang(form.get("lang"));
+  const ttlRaw = String(form.get("ttl") ?? "").trim();
+  const ttl = ttlRaw === "keep" || ALLOWED_TTL_VALUES.has(ttlRaw) ? ttlRaw : "";
   const password = String(form.get("password") ?? "");
   const overwrite = form.get("overwrite") != null;
   const clearPassword = form.get("clear_password") != null;
+  const burn = form.get("burn") != null;
 
   const values = {
     slug,
     title: titleInput,
     lang,
+    ttl,
+    burn,
     content,
     overwrite,
     clearPassword,
@@ -278,7 +337,9 @@ async function createPaste(form, kv) {
   }
 
   const previous = await kv.getWithMetadata(KV_PREFIX + slug);
-  if (previous.value != null && !overwrite) {
+  const previousActive =
+    previous.value != null && !isExpired(previous.metadata);
+  if (previousActive && !overwrite) {
     return adminError(
       kv,
       `提取码「${slug}」已存在；如需覆盖，请勾选「覆盖已有内容」`,
@@ -290,10 +351,28 @@ async function createPaste(form, kv) {
   const metadata = {
     t: (titleInput || firstLine(content) || slug).slice(0, MAX_TITLE_CHARS),
     l: lang,
-    c: previous?.metadata?.c || now,
+    c: (previousActive && previous.metadata?.c) || now,
     u: now,
     p: false,
   };
+
+  if (burn) metadata.b = true;
+
+  const putOptions = { metadata };
+  if (ttl === "keep" && previousActive && previous.metadata?.e > now) {
+    const remainingSec = Math.max(
+      60,
+      Math.ceil((previous.metadata.e - now) / 1000)
+    );
+    metadata.e = now + remainingSec * 1000;
+    putOptions.expirationTtl = remainingSec;
+  } else if (ttl && ttl !== "keep") {
+    const ttlSec = parseInt(ttl, 10);
+    if (ttlSec >= 60) {
+      metadata.e = now + ttlSec * 1000;
+      putOptions.expirationTtl = ttlSec;
+    }
+  }
 
   if (password) {
     const salt = new Uint8Array(16);
@@ -301,14 +380,14 @@ async function createPaste(form, kv) {
     metadata.p = true;
     metadata.s = b64Encode(salt);
     metadata.h = await derivePassword(password, salt);
-  } else if (previous?.metadata?.p && !clearPassword) {
+  } else if (previousActive && previous.metadata?.p && !clearPassword) {
     // 覆盖时留空口令 → 保留原口令，避免误把受保护的内容暴露出去
     metadata.p = true;
     metadata.s = previous.metadata.s;
     metadata.h = previous.metadata.h;
   }
 
-  await kv.put(KV_PREFIX + slug, content, { metadata });
+  await kv.put(KV_PREFIX + slug, content, putOptions);
   return redirect(
     `/pastebin/admin?ok=created&slug=${encodeURIComponent(slug)}`
   );
@@ -325,17 +404,21 @@ async function deletePaste(form, kv) {
 
 async function listPastes(kv) {
   const items = [];
+  const now = Date.now();
   let cursor;
   for (let page = 0; page < 10; page++) {
     const res = await kv.list({ prefix: KV_PREFIX, cursor, limit: 1000 });
     for (const key of res.keys) {
       const meta = key.metadata || {};
+      if (meta.e && now >= meta.e) continue;
       items.push({
         slug: key.name.slice(KV_PREFIX.length),
         title: meta.t || key.name.slice(KV_PREFIX.length),
         lang: normalizeLang(meta.l),
         created: meta.c || 0,
         updated: meta.u || 0,
+        expires: meta.e || 0,
+        burn: !!meta.b,
         protected: !!meta.p,
       });
     }
@@ -344,6 +427,10 @@ async function listPastes(kv) {
   }
   items.sort((a, b) => b.updated - a.updated);
   return items;
+}
+
+function isExpired(metadata) {
+  return !!(metadata?.e && Date.now() >= metadata.e);
 }
 
 async function generateSlug(kv, knownSlugs = null) {
@@ -495,6 +582,12 @@ function fmtTime(ms) {
   return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
+function fmtTimeHtml(ms) {
+  if (!ms) return "—";
+  const iso = new Date(ms).toISOString();
+  return `<time datetime="${escapeHtml(iso)}">${escapeHtml(fmtTime(ms))}</time>`;
+}
+
 function escapeHtml(value) {
   return String(value)
     .replace(/&/g, "&amp;")
@@ -604,6 +697,9 @@ p{margin:0 0 16px}
 .muted{color:var(--muted)}
 .error{color:var(--danger);margin:0}
 .ok{color:var(--ok);margin:0 0 12px}
+.warn{margin:14px 0 0;padding:10px 12px;border-radius:8px;background:rgba(217,119,6,.12);color:#b45309;font-size:13px}
+@media (prefers-color-scheme:dark){.warn{background:rgba(251,191,36,.12);color:#fbbf24}}
+.info{margin:0 0 12px;padding:10px 12px;border-radius:8px;background:rgba(37,99,235,.08);font-size:13px}
 .stack{display:flex;flex-direction:column;gap:14px}
 label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--muted)}
 input,select,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:14px}
@@ -611,6 +707,9 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-
 textarea{resize:vertical;min-height:180px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55}
 button{padding:10px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
 button.link{background:none;color:var(--muted);padding:4px;font-weight:400}
+button.link-btn{background:none;color:var(--accent);padding:0;font-weight:400;font-size:inherit}
+button.link-btn:hover{text-decoration:underline}
+button.link-btn.copied{color:var(--ok)}
 button.secondary{background:var(--bg);color:var(--fg);border:1px solid var(--line);font-weight:500;padding:7px 14px;font-size:13px;flex-shrink:0}
 button.secondary:hover{border-color:var(--muted)}
 button.secondary.copied{color:var(--ok);border-color:var(--ok)}
@@ -621,6 +720,11 @@ a:hover{text-decoration:underline}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .row p{margin:0}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.actions{display:flex;align-items:center;gap:10px;white-space:nowrap}
+.tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
+.tag.burn{color:#b45309;border-color:rgba(217,119,6,.35)}
+@media (prefers-color-scheme:dark){.tag.burn{color:#fbbf24;border-color:rgba(251,191,36,.35)}}
 .checks{display:flex;gap:18px;flex-wrap:wrap}
 label.check{flex-direction:row;align-items:center;gap:8px;font-size:13px}
 label.check input{width:auto}
@@ -636,7 +740,7 @@ a.danger{color:var(--danger)}
 .hint{font-size:12px;color:var(--muted);margin-top:12px}
 .corner{position:fixed;right:18px;bottom:14px;font-size:13px;color:var(--muted)}
 .corner a{color:var(--muted)}
-@media(max-width:560px){.grid2{grid-template-columns:1fr}.card{padding:20px 18px}}
+@media(max-width:560px){.grid2,.grid3{grid-template-columns:1fr}.card{padding:20px 18px}}
 `;
 
 function page(title, body, opts = {}) {
@@ -682,30 +786,40 @@ function renderPastePage(slug, content, metadata) {
   const lang = normalizeLang(metadata?.l);
   const langLabel = LANG_LABELS.get(lang) || "纯文本";
   const nonce = randomNonce();
-  // 受保护的内容无法通过 GET 取原始文本（需要 POST 口令），不展示该链接
-  const corner = metadata?.p
-    ? `<div class="corner"><a href="/pastebin">返回取回页</a></div>`
-    : `<div class="corner"><a href="/p/${encodeURIComponent(slug)}?raw=1">原始文本</a> · <a href="/pastebin">返回取回页</a></div>`;
+  // 受保护或已阅后即焚的内容无法通过 GET 取原始文本，不展示该链接
+  const corner =
+    metadata?.p || metadata?.b
+      ? `<div class="corner"><a href="/pastebin">返回取回页</a></div>`
+      : `<div class="corner"><a href="/p/${encodeURIComponent(slug)}?raw=1">原始文本</a> · <a href="/pastebin">返回取回页</a></div>`;
   const preClass = lang === DEFAULT_LANG ? "content" : "content code";
+  const expiryMeta =
+    metadata?.e && !metadata?.b ? ` · 过期于 ${fmtTimeHtml(metadata.e)}` : "";
+  const burnNotice = metadata?.b
+    ? `<p class="warn">该内容已开启阅后即焚，当前已从服务器销毁，关闭页面后将无法再次访问，请及时复制保存。</p>`
+    : "";
   const body = `
   <main class="card wide">
     <div class="row">
       <div>
         <h1>${escapeHtml(title)}</h1>
-        <p class="muted">提取码 <code>${escapeHtml(slug)}</code> · ${escapeHtml(langLabel)} · 更新于 ${fmtTime(metadata?.u)}</p>
+        <p class="muted">提取码 <code>${escapeHtml(slug)}</code> · ${escapeHtml(langLabel)} · 更新于 ${fmtTimeHtml(metadata?.u)}${expiryMeta}</p>
       </div>
       <button type="button" id="copy-btn" class="secondary">复制</button>
     </div>
+    ${burnNotice}
     <pre class="${preClass}"><code id="paste-code" class="language-${escapeHtml(lang)}">${escapeHtml(content)}</code></pre>
   </main>
   ${corner}`;
-  const headExtra = `<link rel="stylesheet" href="${HLJS_CDN}/styles/github.min.css" media="(prefers-color-scheme: light), (prefers-color-scheme: no-preference)">
-<link rel="stylesheet" href="${HLJS_CDN}/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+  const headExtra = `<link rel="stylesheet" href="${HLJS_CDN}/styles/github.min.css" integrity="${HLJS_SRI.lightCss}" crossorigin="anonymous" referrerpolicy="no-referrer" media="(prefers-color-scheme: light), (prefers-color-scheme: no-preference)">
+<link rel="stylesheet" href="${HLJS_CDN}/styles/github-dark.min.css" integrity="${HLJS_SRI.darkCss}" crossorigin="anonymous" referrerpolicy="no-referrer" media="(prefers-color-scheme: dark)">
 `;
   const bodyExtra = `
-<script src="${HLJS_CDN}/highlight.min.js" defer></script>
+<script src="${HLJS_CDN}/highlight.min.js" integrity="${HLJS_SRI.js}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
 <script nonce="${nonce}">
 window.addEventListener("DOMContentLoaded", function () {
+  ${CLIENT_HELPERS_JS}
+  formatLocalTimes();
+
   var el = document.getElementById("paste-code");
   var rawText = el ? el.textContent : "";
   if (el && window.hljs) hljs.highlightElement(el);
@@ -721,28 +835,6 @@ window.addEventListener("DOMContentLoaded", function () {
       btn.textContent = "复制";
       btn.classList.remove("copied");
     }, 1800);
-  }
-  function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text);
-    }
-    return new Promise(function (resolve, reject) {
-      var ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        if (document.execCommand("copy")) resolve();
-        else reject(new Error("copy failed"));
-      } catch (err) {
-        reject(err);
-      } finally {
-        document.body.removeChild(ta);
-      }
-    });
   }
   btn.addEventListener("click", function () {
     copyText(rawText).then(
@@ -832,26 +924,54 @@ async function renderAdmin(kv, opts = {}) {
       `<option value="${escapeHtml(value)}"${value === selectedLang ? " selected" : ""}>${escapeHtml(label)}</option>`
   ).join("");
 
-  const rows = items
+  const ttlChoices =
+    opts.existingExpires || v.ttl === "keep"
+      ? [["keep", "保持原有效期"], ...TTL_OPTIONS]
+      : TTL_OPTIONS;
+  const selectedTtl = v.ttl || "";
+  const ttlOptions = ttlChoices
     .map(
-      (item) => `<tr>
-        <td><a href="/p/${encodeURIComponent(item.slug)}">${escapeHtml(item.title)}</a></td>
+      ([value, label]) =>
+        `<option value="${escapeHtml(value)}"${value === selectedTtl ? " selected" : ""}>${escapeHtml(label)}</option>`
+    )
+    .join("");
+
+  const rows = items
+    .map((item) => {
+      const sharePath = `/p/${encodeURIComponent(item.slug)}`;
+      const flags = [];
+      if (item.protected) flags.push(`<span class="tag">口令</span>`);
+      if (item.burn) flags.push(`<span class="tag burn">阅后即焚</span>`);
+      if (item.expires) flags.push(fmtTimeHtml(item.expires));
+      const statusHtml = flags.length ? flags.join(" ") : "—";
+      return `<tr>
+        <td><a href="${sharePath}">${escapeHtml(item.title)}</a></td>
         <td><code>${escapeHtml(item.slug)}</code></td>
         <td class="muted">${escapeHtml(LANG_LABELS.get(item.lang) || "纯文本")}</td>
-        <td class="muted">${fmtTime(item.updated)}</td>
-        <td>${item.protected ? "有" : "—"}</td>
-        <td><a class="danger" href="/pastebin/admin?confirm_delete=${encodeURIComponent(item.slug)}">删除</a></td>
-      </tr>`
-    )
+        <td class="muted">${fmtTimeHtml(item.updated)}</td>
+        <td class="muted">${statusHtml}</td>
+        <td>
+          <span class="actions">
+            <button type="button" class="link-btn" data-copy-path="${escapeHtml(sharePath)}">复制链接</button>
+            <a href="/pastebin/admin?edit=${encodeURIComponent(item.slug)}">编辑</a>
+            <a class="danger" href="/pastebin/admin?confirm_delete=${encodeURIComponent(item.slug)}">删除</a>
+          </span>
+        </td>
+      </tr>`;
+    })
     .join("");
 
   const list = items.length
     ? `<table>
-        <thead><tr><th>标题</th><th>提取码</th><th>语言</th><th>更新时间</th><th>口令</th><th></th></tr></thead>
+        <thead><tr><th>标题</th><th>提取码</th><th>语言</th><th>更新时间</th><th>属性 / 过期</th><th>操作</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       <p class="hint">列表来自云端存储，创建或删除后最长可能有约 60 秒延迟。</p>`
     : `<p class="muted">还没有任何内容。</p>`;
+
+  const editingNotice = opts.editing
+    ? `<p class="info">正在编辑：<code>${escapeHtml(opts.editing)}</code> · <a href="/pastebin/admin">取消编辑</a></p>`
+    : "";
 
   const nonce = randomNonce();
   const body = `
@@ -864,7 +984,8 @@ async function renderAdmin(kv, opts = {}) {
       </form>
     </div>
     ${banner}
-    <h2>新建 / 覆盖</h2>
+    <h2>${opts.editing ? "编辑内容" : "新建 / 覆盖"}</h2>
+    ${editingNotice}
     <form method="post" action="/pastebin/admin" class="stack">
       <input type="hidden" name="action" value="create">
       <div class="grid2">
@@ -875,9 +996,12 @@ async function renderAdmin(kv, opts = {}) {
           <input name="title" value="${escapeHtml(v.title || "")}" placeholder="默认取正文第一行" autocomplete="off">
         </label>
       </div>
-      <div class="grid2">
+      <div class="grid3">
         <label>语言
           <select name="lang">${langOptions}</select>
+        </label>
+        <label>有效期
+          <select name="ttl">${ttlOptions}</select>
         </label>
         <label>口令（可选）
           <input name="password" type="password" autocomplete="new-password" placeholder="留空表示不设口令">
@@ -886,6 +1010,7 @@ async function renderAdmin(kv, opts = {}) {
       <div class="checks">
         <label class="check"><input type="checkbox" name="overwrite"${v.overwrite ? " checked" : ""}> 覆盖已有内容</label>
         <label class="check"><input type="checkbox" name="clear_password"${v.clearPassword ? " checked" : ""}> 清除原有口令</label>
+        <label class="check"><input type="checkbox" name="burn"${v.burn ? " checked" : ""}> 阅后即焚</label>
       </div>
       <label>正文
         <textarea name="content" rows="12" required>${escapeHtml(v.content || "")}</textarea>
@@ -899,24 +1024,53 @@ async function renderAdmin(kv, opts = {}) {
   const bodyExtra = `
 <script nonce="${nonce}">
 (function () {
+  ${CLIENT_HELPERS_JS}
+  formatLocalTimes();
+
   var el = document.getElementById("slug-input");
-  if (!el) return;
-  var selectOnMouseUp = false;
-  el.addEventListener("focus", function () {
-    selectOnMouseUp = true;
-    el.select();
-  });
-  el.addEventListener("mouseup", function (e) {
-    if (selectOnMouseUp) {
-      e.preventDefault();
+  if (el) {
+    var selectOnMouseUp = false;
+    el.addEventListener("focus", function () {
+      selectOnMouseUp = true;
+      el.select();
+    });
+    el.addEventListener("mouseup", function (e) {
+      if (selectOnMouseUp) {
+        e.preventDefault();
+        selectOnMouseUp = false;
+      }
+    });
+    el.addEventListener("keydown", function () {
       selectOnMouseUp = false;
-    }
-  });
-  el.addEventListener("keydown", function () {
-    selectOnMouseUp = false;
-  });
-  el.addEventListener("blur", function () {
-    selectOnMouseUp = false;
+    });
+    el.addEventListener("blur", function () {
+      selectOnMouseUp = false;
+    });
+  }
+
+  document.querySelectorAll("[data-copy-path]").forEach(function (btn) {
+    var timer = null;
+    btn.addEventListener("click", function () {
+      var fullUrl = location.origin + btn.getAttribute("data-copy-path");
+      copyText(fullUrl).then(
+        function () {
+          btn.textContent = "已复制";
+          btn.classList.add("copied");
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(function () {
+            btn.textContent = "复制链接";
+            btn.classList.remove("copied");
+          }, 1800);
+        },
+        function () {
+          btn.textContent = "复制失败";
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(function () {
+            btn.textContent = "复制链接";
+          }, 1800);
+        }
+      );
+    });
   });
 })();
 </script>`;
@@ -924,12 +1078,45 @@ async function renderAdmin(kv, opts = {}) {
   return htmlResponse(page("管理 · 文本分享", body, { bodyExtra }), 200, csp);
 }
 
+const CLIENT_HELPERS_JS = `
+  function pad2(n) { return n < 10 ? "0" + n : String(n); }
+  function formatLocalTimes() {
+    document.querySelectorAll("time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    });
+  }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) resolve();
+        else reject(new Error("copy failed"));
+      } catch (err) {
+        reject(err);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    });
+  }
+`;
+
 function adminBanner(opts) {
   if (opts.error) return `<p class="error">${escapeHtml(opts.error)}</p>`;
   if (opts.ok === "created" && opts.slug) {
     const slug = escapeHtml(opts.slug);
     const href = `/p/${encodeURIComponent(opts.slug)}`;
-    return `<p class="ok">已保存：<a href="${href}">/p/${slug}</a></p>`;
+    return `<p class="ok">已保存：<a href="${href}">/p/${slug}</a> · <button type="button" class="link-btn" data-copy-path="${escapeHtml(href)}">复制链接</button></p>`;
   }
   if (opts.ok === "deleted" && opts.slug) {
     return `<p class="ok">已删除：<code>${escapeHtml(opts.slug)}</code></p>`;
